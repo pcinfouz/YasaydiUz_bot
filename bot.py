@@ -21,7 +21,7 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -224,20 +224,54 @@ def intent(text: str) -> str:
 
 # ----------------------------------------------------------------- HANDLERLAR
 START_TEXT = (
-    "Salom! Men Yasaydi Bot 🤖\n\n"
-    "📸 Rasm yuboring — misol/masalani (matematika, fizika, kimyo...) "
-    "qadamma-qadam yechib beraman.\n"
-    "📊 \"Slayd kerak: Quyosh tizimi\" deb yozing — 8 ta slaydli PowerPoint "
-    "tayyorlayman.\n"
-    "🌐 \"Sayt kerak: kofe do'koni uchun\" deb yozing — to'liq index.html "
-    "yasab beraman.\n"
-    "💬 Yoki oddiy savol bering.\n\n"
-    "Buyruqlar: /slayd mavzu  •  /sayt tavsif"
+    "👋 <b>Assalomu alaykum! Men Yasaydi Bot 🤖</b>\n"
+    "O'qish va ijod uchun aqlli yordamchingizman.\n\n"
+    "━━━━━━━━━━━━━━━\n"
+    "✨ <b>NIMA QILA OLAMAN?</b>\n\n"
+    "📸 <b>Misol yechish</b>\n"
+    "Matematika, fizika, kimyo, geometriya va boshqa fanlardan misol yoki "
+    "masala rasmini yuboring — qadamma-qadam tushuntirib yechib beraman.\n\n"
+    "📊 <b>Slayd yasash</b>\n"
+    "Istalgan mavzuda 8 ta slaydli PowerPoint (.pptx) tayyorlab beraman.\n"
+    "Buyruq: <code>/slayd Quyosh tizimi</code>\n\n"
+    "🌐 <b>Veb-sayt yasash</b>\n"
+    "Qanday sayt kerakligini yozing — men tayyor <b>index.html</b> faylini "
+    "yasab beraman. Uni brauzerda ochib ko'rasiz.\n"
+    "Buyruq: <code>/website Kofe do'koni uchun sayt</code>\n\n"
+    "💬 <b>Savol-javob</b>\n"
+    "Istalgan savolingizni yozing, javob beraman.\n"
+    "━━━━━━━━━━━━━━━\n\n"
+    "📌 <b>BUYRUQLAR</b>\n"
+    "/slayd — slayd yasash\n"
+    "/website — sayt yasash\n"
+    "/help — yordam va aloqa\n\n"
+    "🆘 Muammo bo'lsa yoki yordam kerak bo'lsa: @berdaliyav"
+)
+
+HELP_TEXT = (
+    "🆘 <b>YORDAM</b>\n\n"
+    "<b>Qanday foydalanish kerak?</b>\n\n"
+    "1️⃣ <b>Misol yechish:</b> masalaning rasmini yuboring. Aniqroq bo'lishi "
+    "uchun rasmga izoh ham yozishingiz mumkin.\n\n"
+    "2️⃣ <b>Slayd:</b>\n"
+    "<code>/slayd Fotosintez</code>\n"
+    "yoki oddiy yozing: <i>\"Ekologiya haqida slayd kerak\"</i>\n\n"
+    "3️⃣ <b>Sayt:</b>\n"
+    "<code>/website Oshxona uchun sayt, qizil rangda</code>\n"
+    "Qancha aniq yozsangiz, sayt shuncha yaxshi chiqadi: rang, bo'limlar, "
+    "nom va boshqalarni yozing.\n\n"
+    "⏳ Slayd va sayt tayyorlanishi 30-60 soniya oladi, iltimos kuting.\n\n"
+    "━━━━━━━━━━━━━━━\n"
+    "❗ Bot ishlamasa yoki xato chiqsa, bog'laning: @berdaliyav"
 )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(START_TEXT)
+    await update.message.reply_text(START_TEXT, parse_mode="HTML")
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
 
 
 async def do_slide(update: Update, topic: str):
@@ -286,7 +320,7 @@ async def cmd_site(update: Update, context: ContextTypes.DEFAULT_TYPE):
     brief = " ".join(context.args).strip()
     if not brief:
         await update.message.reply_text(
-            "Qanday sayt kerakligini yozing. Masalan: /sayt Kofe do'koni uchun sayt"
+            "Qanday sayt kerakligini yozing. Masalan: /website Kofe do'koni uchun sayt"
         )
         return
     await safe(update, do_site(update, brief))
@@ -343,6 +377,17 @@ async def on_image_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe(update, run())
 
 
+async def post_init(app: Application):
+    await app.bot.set_my_commands(
+        [
+            BotCommand("start", "Botni boshlash"),
+            BotCommand("slayd", "Slayd yasash"),
+            BotCommand("website", "Veb-sayt yasash"),
+            BotCommand("help", "Yordam va aloqa"),
+        ]
+    )
+
+
 async def safe(update: Update, coro):
     try:
         await coro
@@ -379,10 +424,17 @@ def start_health_server():
 
 def main():
     start_health_server()
-    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
-    app.add_handler(CommandHandler(["start", "help"], start))
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .build()
+    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("slayd", cmd_slide))
-    app.add_handler(CommandHandler("sayt", cmd_site))
+    app.add_handler(CommandHandler(["website", "sayt"], cmd_site))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.IMAGE, on_image_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
