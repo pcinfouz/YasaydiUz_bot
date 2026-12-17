@@ -39,6 +39,14 @@ log = logging.getLogger("yasaydi")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+# Asosiy model ishlamasa (limit tugasa va h.k.) shu modellarga o'tadi
+FALLBACKS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_FALLBACKS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+    ).split(",")
+    if m.strip()
+]
 PORT = int(os.getenv("PORT", "10000"))
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -92,18 +100,20 @@ async def ask(contents, system, json_mode=False, max_tokens=8192, temperature=0.
         response_mime_type="application/json" if json_mode else None,
     )
     last = None
-    for attempt in range(2):
+    for model in [MODEL] + FALLBACKS:
         try:
             r = await client.aio.models.generate_content(
-                model=MODEL, contents=contents, config=cfg
+                model=model, contents=contents, config=cfg
             )
             text = (r.text or "").strip()
             if text:
                 return text
+            last = RuntimeError(f"{model}: bo'sh javob")
+            log.warning("%s: bo'sh javob", model)
         except Exception as e:  # noqa: BLE001
             last = e
-            log.warning("Gemini xato (urinish %s): %s", attempt + 1, e)
-    raise RuntimeError(f"Gemini javob bermadi: {last}")
+            log.warning("Gemini xato (%s): %s", model, e)
+    raise RuntimeError(f"Barcha modellar xato berdi: {last}")
 
 
 def strip_fences(t: str) -> str:
