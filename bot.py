@@ -38,7 +38,7 @@ log = logging.getLogger("yasaydi")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 PORT = int(os.getenv("PORT", "10000"))
 
 client = genai.Client(api_key=GEMINI_API_KEY)
