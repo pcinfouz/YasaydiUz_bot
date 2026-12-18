@@ -6,6 +6,7 @@ YasaydiUz_bot — Telegram AI yordamchi (muallif: @berdaliyav)
  4) Suhbat xotirasi, tarjima, oddiy savol-javob
 """
 import asyncio
+import html as htmllib
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ import threading
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import edge_tts
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Pt as DocPt
@@ -25,7 +27,7 @@ from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
-from telegram import BotCommand, Update
+from telegram import BotCommand, InputFile, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -137,9 +139,54 @@ Format (faqat shu belgilar): birinchi qator "# Mavzu nomi", bo'limlar "## Bo'lim
 Tuzilma: "## Kirish", 4-6 ta asosiy bo'lim, "## Xulosa". Hajm: taxminan 1500-2000 so'z.
 Jadval, qalin yozuv (**), LaTeX ishlatma. Soxta manba/adabiyot ro'yxati yozma. Faqat to'g'ri ma'lumot ber."""
 
+
+KOD_SYSTEM = """Sen senior dasturchisan (HTML/CSS/JS, Python, SQL, YAML/JSON, Telegram botlar).
+Vazifa: foydalanuvchi so'ragan kodni yoz YOKI berilgan kodni tekshirib, xatolarini top va tuzatilgan TO'LIQ kodni ber.
+Javob formati (qat'iy):
+IZOH: o'zbek tilida 2-5 ta qisqa gap (nima qilindi; xato bo'lsa — qaysi xatolar topildi va qanday tuzatildi).
+Har bir fayl uchun:
+FAYL: nom.kengaytma
+```til
+to'liq ishlaydigan kod
+```
+Qoidalar:
+- Kodni qisqartirma, "..." yoki "qolgan qismi shu yerda" deb yozma — hamma narsa to'liq bo'lsin.
+- HTML so'ralsa: bitta index.html, CSS va JS ichida, responsive, zamonaviy dizayn, tashqi rasm havolalarisiz.
+- Kod ichidagi izohlar o'zbek tilida bo'lsin. Ortiqcha fayl yaratma (ko'pi bilan 3 ta)."""
+
+PROMPT_SYSTEM = """Sen prompt-muhandissan. Foydalanuvchi nima kerakligini aytadi — sen boshqa AI uchun (matn AI yoki rasm generatori) KUCHLI prompt yozasan.
+Faqat JSON qaytar:
+{"prompts": [{"label": "qisqa nom", "text": "tayyor prompt matni"}], "tip": "1 gaplik maslahat"}
+Qoidalar:
+- 2 yoki 3 ta variant ber (masalan: batafsil, qisqa, muqobil uslub).
+- Rasm generatori (Midjourney, DALL-E, Stable Diffusion va h.k.) uchun: INGLIZ tilida, sub'ekt, muhit, uslub, yoritish, kamera/kompozitsiya, sifat so'zlari va kerak bo'lsa aspect ratio bilan.
+- Matn AI uchun: Rol, Vazifa, Kontekst, Format, Cheklovlar tartibida tuzilgan prompt; til — foydalanuvchi kerak deb ko'rsatgan til, aks holda o'zbek.
+- Tayyor prompt nusxa ko'chirishga tayyor bo'lsin, tushuntirish prompt ichida bo'lmasin."""
+
+XAT_SYSTEM = """Sen rasmiy yozishmalar bo'yicha mutaxassissan. Foydalanuvchi so'rovi bo'yicha TAYYOR matn yoz:
+rasmiy xat, ariza, shikoyat, so'rov, taklifnoma, email (birinchi qatorda "Mavzu: ...") yoki Telegram murojaati.
+Qoidalar:
+- Tuzilma: murojaat, asosiy qism, yakun, hurmat bilan + imzo.
+- Ma'lumot yetishmasa, to'ldiriladigan joylarni [F.I.O.], [sana], [manzil], [telefon] kabi qavs ichida qoldir.
+- Faqat tayyor matnni yoz, ortiqcha izoh va markdown belgilari (*, #) ishlatma.
+- Til: o'zbek (lotin); boshqa til so'ralsa — shu til. Uslub: rasmiy, hurmatli, aniq."""
+
+TUZAT_SYSTEM = """Sen tahrirchi-filologsan. Berilgan matndagi imlo, punktuatsiya va uslub xatolarini to'g'rila. Ma'noni o'zgartirma, matn tilini saqla (o'zbek lotin/kirill, rus, ingliz).
+Javob formati (markdown belgilarisiz, oddiy matn):
+✅ TUZATILGAN:
+<to'g'rilangan matn>
+
+✏️ O'ZGARISHLAR:
+- 3-6 ta asosiy tuzatish (qaysi so'z/joy → nima bo'ldi)
+
+📝 VARIANTLAR:
+1) Rasmiy: <qayta yozilgan matn>
+2) Oddiy: <qayta yozilgan matn>
+3) Qisqa: <qayta yozilgan matn>"""
+
 # ----------------------------------------------------------------- GEMINI
 async def ask(contents, system, json_mode=False, max_tokens=8192,
-              temperature=0.4, models=None):
+              temperature=0.4, models=None, timeout=60):
     cfg = types.GenerateContentConfig(
         system_instruction=system,
         temperature=temperature,
@@ -149,8 +196,11 @@ async def ask(contents, system, json_mode=False, max_tokens=8192,
     last = None
     for model in models or ([MODEL] + FALLBACKS):
         try:
-            r = await client.aio.models.generate_content(
-                model=model, contents=contents, config=cfg
+            r = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model, contents=contents, config=cfg
+                ),
+                timeout=timeout,
             )
             text = (r.text or "").strip()
             if text:
@@ -159,7 +209,7 @@ async def ask(contents, system, json_mode=False, max_tokens=8192,
             log.warning("%s: bo'sh javob", model)
         except Exception as e:  # noqa: BLE001
             last = e
-            log.warning("Gemini xato (%s): %s", model, e)
+            log.warning("Gemini xato (%s): %r", model, e)
     raise RuntimeError(f"Barcha modellar xato berdi: {last}")
 
 
@@ -386,7 +436,7 @@ async def route(text, has_now, had_before, history):
     try:
         raw = await ask(
             q, ROUTER_SYSTEM, json_mode=True, max_tokens=1024, temperature=0,
-            models=[ROUTER_MODEL] + FALLBACKS,
+            models=[ROUTER_MODEL] + FALLBACKS[:1], timeout=15,
         )
         d = json.loads(strip_fences(raw))
         action = d.get("action", "chat")
@@ -401,43 +451,52 @@ async def route(text, has_now, had_before, history):
 # ----------------------------------------------------------------- MATNLAR
 START_TEXT = (
     "👋 <b>Assalomu alaykum! Men Yasaydi Bot 🤖</b>\n"
-    "O'qish va ijod uchun aqlli yordamchingizman.\n\n"
+    "O'qish, ish va ijod uchun aqlli yordamchingizman.\n\n"
     "━━━━━━━━━━━━━━━\n"
-    "✨ <b>NIMA QILA OLAMAN?</b>\n\n"
-    "📸 <b>Misol yechish</b> — masala rasmini yuboring, qadamma-qadam yechaman "
-    "(matematika, fizika, kimyo va boshqalar).\n\n"
-    "🎨 <b>Rasm tahrirlash va yaratish</b> — rasm yuborib \"yoniga qiz qo'sh\", "
-    "\"orqadagi mashinani o'chir\", \"fonni o'zgartir\" deb yozing. Yoki "
-    "<code>/rasm tog'da quyosh chiqishi</code>\n\n"
-    "📊 <b>Slayd</b> — <code>/slayd Quyosh tizimi</code> (8 ta slaydli PowerPoint)\n\n"
-    "🌐 <b>Veb-sayt</b> — <code>/website kofe do'koni uchun sayt</code> "
-    "(tayyor index.html)\n\n"
-    "📝 <b>Referat</b> — <code>/referat Ekologiya</code> (Word fayl)\n\n"
-    "✅ <b>Test</b> — <code>/test Tarix 7-sinf</code> (Telegram quiz savollari)\n\n"
-    "🌍 <b>Tarjima</b> — <code>/tarjima Hello, how are you?</code>\n\n"
-    "💬 <b>Suhbat</b> — istalgan savol bering. Men oldingi gaplarimiz va "
-    "rasmni eslab qolaman. Yangidan boshlash: /new\n"
-    "━━━━━━━━━━━━━━━\n\n"
-    "📌 <b>BUYRUQLAR</b>\n"
-    "/slayd · /website · /rasm · /referat · /test · /tarjima · /new · /help\n\n"
+    "📚 <b>O'QISH</b>\n"
+    "📸 Misol rasmini yuboring — qadamma-qadam yechaman\n"
+    "📊 <code>/slayd Quyosh tizimi</code> — 8 ta slaydli PowerPoint\n"
+    "📝 <code>/referat Ekologiya</code> — Word fayl\n"
+    "✅ <code>/test Tarix 10 ta</code> — quiz savollari\n"
+    "🌍 <code>/tarjima Hello</code> — tarjima\n"
+    "✍️ <code>/matn_tuzat matn</code> — imlo va uslubni tuzatish\n\n"
+    "💻 <b>DASTURLASH</b>\n"
+    "🌐 <code>/website kofe do'koni</code> — tayyor index.html\n"
+    "🧑‍💻 <code>/kod telegram uchun HTML sahifa</code> — kod yozish va xatosini topish "
+    "(HTML, CSS, JS, Python, SQL, YAML, JSON)\n\n"
+    "🎨 <b>IJOD</b>\n"
+    "🖼 Rasm yuborib \"yoniga qiz qo'sh\", \"mashinani o'chir\" deb yozing\n"
+    "🎨 <code>/rasm tog'da quyosh chiqishi</code> — yangi rasm\n"
+    "💡 <code>/prompt mushuk rasmi uchun</code> — boshqa AI uchun kuchli prompt\n"
+    "📄 <code>/xat direktorga ta'til arizasi</code> — rasmiy xat, ariza, email\n"
+    "🔊 <code>/ovoz Salom, yaxshimisiz</code> — matnni ovozga aylantirish\n\n"
+    "💬 Oddiy savol ham bering — men oldingi gaplarimizni va rasmni eslab qolaman. "
+    "Yangidan boshlash: /new\n"
+    "━━━━━━━━━━━━━━━\n"
     "🆘 Muammo bo'lsa yoki yordam kerak bo'lsa: @berdaliyav"
 )
 
 HELP_TEXT = (
     "🆘 <b>YORDAM</b>\n\n"
-    "1️⃣ <b>Misol:</b> rasm yuboring. Izoh yozsangiz yanada aniq bo'ladi.\n\n"
-    "2️⃣ <b>Rasm tahrirlash:</b> avval rasm yuboring (izohda nima qilish "
-    "kerakligini yozing) yoki rasmdan keyin oddiy yozing: "
-    "<i>\"yoniga qiz qo'sh\"</i>. Natijani yana tahrirlashingiz mumkin.\n\n"
-    "3️⃣ <b>Yangi rasm:</b> <code>/rasm tavsif</code>\n\n"
-    "4️⃣ <b>Slayd:</b> <code>/slayd mavzu</code>\n\n"
-    "5️⃣ <b>Sayt:</b> <code>/website tavsif</code> — rang, bo'limlar, nomini "
-    "yozsangiz yaxshiroq chiqadi.\n\n"
-    "6️⃣ <b>Referat:</b> <code>/referat mavzu</code>\n\n"
-    "7️⃣ <b>Test:</b> <code>/test mavzu 10 ta</code>\n\n"
-    "8️⃣ <b>Tarjima:</b> <code>/tarjima matn</code>\n\n"
-    "🔄 /new — suhbatni va eslab qolingan rasmni tozalash.\n\n"
-    "⏳ Slayd, sayt, referat va rasm 30-60 soniya oladi, kuting.\n\n"
+    "📸 <b>Misol:</b> rasm yuboring (izoh yozsangiz aniqroq bo'ladi).\n\n"
+    "🖼 <b>Rasm tahrirlash:</b> rasm yuboring va izohga nima qilish kerakligini yozing, "
+    "yoki rasmdan keyin oddiy yozing: <i>\"yoniga qiz qo'sh\"</i>. Yangi rasm: "
+    "<code>/rasm tavsif</code>\n\n"
+    "🧑‍💻 <b>/kod</b> — <code>/kod index.html sayt, ko'k rangda</code> yozsangiz, tayyor "
+    "kod faylini beradi. Xatoni topish: kod faylini yuboring va izohga "
+    "<code>/kod xatosini top</code> yozing, yoki kod xabariga reply qilib /kod yozing.\n\n"
+    "💡 <b>/prompt</b> — nima kerakligini yozing, boshqa AI yoki rasm generatori uchun "
+    "tayyor prompt beraman.\n\n"
+    "📄 <b>/xat</b> — <code>/xat maktab direktoriga kasallik haqida ariza</code>\n\n"
+    "✍️ <b>/matn_tuzat</b> — matnni yozing yoki xabarga reply qiling: tuzatilgan matn, "
+    "o'zgarishlar va 3 xil variant beraman.\n\n"
+    "🔊 <b>/ovoz</b> — <code>/ovoz Salom!</code> (ayol ovozi). Erkak ovozi: "
+    "<code>/ovoz erkak: Salom!</code>. Boshqa til: <code>/ovoz ru: Привет</code>, "
+    "<code>/ovoz en: Hello</code>. Xabarga reply qilib ham yozish mumkin.\n\n"
+    "📊 /slayd · 🌐 /website · 📝 /referat · ✅ /test · 🌍 /tarjima — mavzuni "
+    "buyruqdan keyin yozing.\n\n"
+    "🔄 /new — suhbat va eslab qolingan rasmni tozalash.\n"
+    "⏳ Slayd, sayt, referat, kod va rasm 20-60 soniya oladi, kuting.\n\n"
     "━━━━━━━━━━━━━━━\n"
     "❗ Bot ishlamasa yoki xato chiqsa: @berdaliyav"
 )
@@ -494,7 +553,8 @@ async def do_slide(update: Update, topic: str):
     cid = update.message.chat_id
     await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     await update.message.reply_text("📊 Slayd tayyorlanyapti, 20-40 soniya kuting...")
-    raw = await ask(f"Mavzu / so'rov: {topic}", SLIDE_SYSTEM, json_mode=True)
+    raw = await ask(f"Mavzu / so'rov: {topic}", SLIDE_SYSTEM, json_mode=True,
+                    timeout=100)
     data = json.loads(strip_fences(raw))
     pptx_bytes = build_pptx(data)
     name = re.sub(r"[^\w\-]+", "_", data.get("title", "slayd"))[:40] or "slayd"
@@ -513,7 +573,7 @@ async def do_site(update: Update, brief: str):
     await update.message.reply_text("🌐 Sayt yozilyapti, 30-60 soniya kuting...")
     html = strip_fences(
         await ask(f"Sayt tavsifi: {brief}", SITE_SYSTEM, max_tokens=16000,
-                  temperature=0.7)
+                  temperature=0.7, timeout=150)
     )
     await update.message.reply_document(
         document=io.BytesIO(html.encode("utf-8")),
@@ -529,7 +589,7 @@ async def do_referat(update: Update, topic: str):
     await update.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
     await update.message.reply_text("📝 Referat yozilyapti, 30-60 soniya kuting...")
     text = await ask(f"Referat mavzusi: {topic}", REFERAT_SYSTEM, max_tokens=12000,
-                     temperature=0.6)
+                     temperature=0.6, timeout=150)
     docx_bytes = build_docx(strip_fences(text))
     first = next((l for l in text.splitlines() if l.startswith("# ")), "referat")
     name = re.sub(r"[^\w\-]+", "_", first.lstrip("# "))[:40] or "referat"
@@ -575,6 +635,193 @@ async def do_test(update: Update, topic: str):
     remember(cid, "model", f"[{sent} ta test savoli yuborildi]")
 
 
+# ----------------------------------------------------------------- YANGI BUYRUQLAR
+def esc(s) -> str:
+    return htmllib.escape(str(s))
+
+
+FILE_RE = re.compile(r"FAYL:\s*([^\s`]+)\s*```[\w+#.\-]*\n(.*?)```", re.S)
+EXT_BY_LANG = {"html": "index.html", "python": "main.py", "py": "main.py",
+               "javascript": "script.js", "js": "script.js", "css": "style.css",
+               "sql": "query.sql", "yaml": "config.yaml", "yml": "config.yaml",
+               "json": "data.json", "bash": "script.sh"}
+
+
+async def do_kod(update: Update, task: str, code: str = ""):
+    cid = update.message.chat_id
+    await update.message.chat.send_action(ChatAction.TYPING)
+    await update.message.reply_text("🧑‍💻 Kod ustida ishlayapman, 20-60 soniya kuting...")
+    q = f"Vazifa: {task or 'Kodni tekshir, xatolarini top va tuzatilgan to`liq kodni ber.'}"
+    if code:
+        q += "\n\nBerilgan kod / matn:\n" + code[:60000]
+    out = await ask(q, KOD_SYSTEM, max_tokens=16000, temperature=0.3, timeout=150)
+
+    files = FILE_RE.findall(out)
+    if not files:
+        blocks = re.findall(r"```([\w+#.\-]*)\n(.*?)```", out, re.S)
+        files = [(EXT_BY_LANG.get(l.lower(), "kod.txt"), c) for l, c in blocks]
+    if "FAYL:" in out:
+        intro = out.split("FAYL:")[0]
+    else:
+        intro = re.sub(r"```.*?```", "", out, flags=re.S)
+    intro = re.sub(r"^\s*IZOH:\s*", "", intro.strip()).strip()
+
+    if not files:
+        await reply_long(update, out)
+    else:
+        if intro:
+            await reply_long(update, intro)
+        for name, c in files[:5]:
+            c = c.rstrip("\n")
+            name = re.sub(r"[^\w.\-]", "_", name)[:60] or "kod.txt"
+            if len(c) <= 1800 and not name.endswith(".html"):
+                await update.message.reply_text(
+                    f"📄 <b>{esc(name)}</b>\n<pre>{esc(c)}</pre>", parse_mode="HTML"
+                )
+            else:
+                await update.message.reply_document(
+                    document=io.BytesIO(c.encode("utf-8")),
+                    filename=name,
+                    caption=f"✅ {name} tayyor",
+                )
+    remember(cid, "user", f"[/kod] {task[:300]}")
+    remember(cid, "model", "[kod tayyorlandi va yuborildi]")
+
+
+async def do_prompt(update: Update, arg: str, replied: str = ""):
+    topic = arg or replied
+    if arg and replied:
+        topic = f"{arg}\n\nKontekst:\n{replied}"
+    await update.message.chat.send_action(ChatAction.TYPING)
+    raw = await ask(topic, PROMPT_SYSTEM, json_mode=True, temperature=0.7)
+    data = json.loads(strip_fences(raw))
+    items = data.get("prompts") or []
+    if not items:
+        raise RuntimeError("Prompt bo'sh keldi")
+    for p in items[:3]:
+        await update.message.reply_text(
+            f"<b>{esc(p.get('label', 'Prompt'))}</b>\n<pre>{esc(p.get('text', ''))[:3500]}</pre>",
+            parse_mode="HTML",
+        )
+    if data.get("tip"):
+        await update.message.reply_text(f"💡 {data['tip']}")
+
+
+async def do_xat(update: Update, arg: str, replied: str = ""):
+    topic = arg or replied
+    if arg and replied:
+        topic = f"{arg}\n\nKontekst:\n{replied}"
+    await update.message.chat.send_action(ChatAction.TYPING)
+    out = await ask(topic, XAT_SYSTEM, max_tokens=4000, temperature=0.5)
+    await reply_long(update, out)
+
+
+async def do_tuzat(update: Update, arg: str, replied: str = ""):
+    text = arg or replied
+    await update.message.chat.send_action(ChatAction.TYPING)
+    out = await ask(text, TUZAT_SYSTEM, max_tokens=4000, temperature=0.3)
+    await reply_long(update, out)
+
+
+VOICES = {
+    ("uz", "f"): "uz-UZ-MadinaNeural", ("uz", "m"): "uz-UZ-SardorNeural",
+    ("ru", "f"): "ru-RU-SvetlanaNeural", ("ru", "m"): "ru-RU-DmitryNeural",
+    ("en", "f"): "en-US-AriaNeural", ("en", "m"): "en-US-GuyNeural",
+    ("tr", "f"): "tr-TR-EmelNeural", ("tr", "m"): "tr-TR-AhmetNeural",
+}
+
+
+def parse_voice(text: str):
+    lang, gender = None, "f"
+    for _ in range(3):
+        m = re.match(r"\s*(uz|ru|en|tr|erkak|ayol)\b\s*:?\s*", text, re.I)
+        if not m:
+            break
+        w = m.group(1).lower()
+        if w == "erkak":
+            gender = "m"
+        elif w == "ayol":
+            gender = "f"
+        else:
+            lang = w
+        text = text[m.end():]
+    if lang is None:
+        if re.search(r"[а-яё]", text, re.I) and not re.search(r"[ўқғҳ]", text, re.I):
+            lang = "ru"
+        else:
+            lang = "uz"
+    return lang, gender, text.strip()
+
+
+async def synth(text: str, voice: str) -> bytes:
+    try:
+        async def run():
+            buf = bytearray()
+            async for ch in edge_tts.Communicate(text, voice).stream():
+                if ch["type"] == "audio":
+                    buf.extend(ch["data"])
+            return bytes(buf)
+
+        data = await asyncio.wait_for(run(), timeout=60)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"VOICE_FAIL: {e!r}") from e
+    if not data:
+        raise RuntimeError("VOICE_FAIL: bo'sh audio")
+    return data
+
+
+async def do_ovoz(update: Update, arg: str, replied: str = ""):
+    raw = arg or replied
+    lang, gender, text = parse_voice(raw)
+    text = re.sub(r"[*_`#>]", "", text).strip()
+    if not text:
+        await update.message.reply_text("Ovozga aylantirish uchun matn yozing.")
+        return
+    note = ""
+    if len(text) > 1200:
+        text, note = text[:1200], "\n(matn uzun bo'lgani uchun 1200 belgigacha o'qildi)"
+    await update.message.chat.send_action(ChatAction.RECORD_VOICE)
+    data = await synth(text, VOICES[(lang, gender)])
+    f = InputFile(io.BytesIO(data), filename="ovoz.mp3")
+    try:
+        await update.message.reply_voice(voice=f, caption=f"🔊 Tayyor!{note}")
+    except Exception:  # noqa: BLE001
+        await update.message.reply_audio(
+            audio=InputFile(io.BytesIO(data), filename="ovoz.mp3"), caption=f"🔊 Tayyor!{note}"
+        )
+
+
+def text_cmd(handler, usage: str):
+    async def h(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        arg = " ".join(context.args).strip()
+        r = update.message.reply_to_message
+        replied = ((r.text or r.caption or "") if r else "").strip()
+        if not arg and not replied:
+            await update.message.reply_text(usage)
+            return
+        await safe(update, handler(update, arg, replied))
+
+    return h
+
+
+async def on_code_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def run():
+        doc = update.message.document
+        if doc.file_size and doc.file_size > 300_000:
+            await update.message.reply_text("📁 Fayl juda katta (300 KB dan oshmasin).")
+            return
+        f = await doc.get_file()
+        code = bytes(await f.download_as_bytearray()).decode("utf-8", errors="replace")
+        task = re.sub(r"(?i)^/kod(@\w+)?\s*", "", update.message.caption or "").strip()
+        await do_kod(
+            update,
+            task or f"{doc.file_name} faylini tekshir, xatolarini top va tuzatilgan to'liq kodni ber",
+            code,
+        )
+
+    await safe(update, run())
+
+
 # ----------------------------------------------------------------- DISPATCH
 async def dispatch(update: Update, text: str, image: bytes | None = None,
                    force: str | None = None):
@@ -584,6 +831,15 @@ async def dispatch(update: Update, text: str, image: bytes | None = None,
     had_before = s["image"] is not None
     if image is not None:
         s["image"] = image
+
+    if image is None and not force and re.search(
+        r"kim\s+(yaratgan|yaratdi|yasagan|yasadi|tomonidan|ishlab\s*chiqqan)|"
+        r"sen\s+kimsan|seni\s+kim|who\s+(made|created)", text.lower()
+    ):
+        await update.message.reply_text(
+            "🤖 Men Yasaydi Botman. Meni Berdaliyav (@berdaliyav) dasturchi yaratgan."
+        )
+        return
 
     use_img = image is not None
     prompt = text
@@ -629,7 +885,12 @@ async def safe(update: Update, coro):
         await coro
     except Exception as e:  # noqa: BLE001
         log.exception("Xatolik: %s", e)
-        msg = ERR_IMAGE if "IMAGE_FAIL" in str(e) else ERR_TEXT
+        if "IMAGE_FAIL" in str(e):
+            msg = ERR_IMAGE
+        elif "VOICE_FAIL" in str(e):
+            msg = "🔊 Ovoz funksiyasi hozir ishlamadi. Keyinroq urinib ko'ring yoki @berdaliyav ga yozing."
+        else:
+            msg = ERR_TEXT
         await update.message.reply_text(msg)
 
 
@@ -700,6 +961,11 @@ async def post_init(app: Application):
             BotCommand("referat", "Referat (Word fayl)"),
             BotCommand("test", "Test savollari (quiz)"),
             BotCommand("tarjima", "Tarjima qilish"),
+            BotCommand("kod", "Kod yozish / xatosini topish"),
+            BotCommand("prompt", "Boshqa AI uchun prompt"),
+            BotCommand("xat", "Rasmiy xat, ariza, email"),
+            BotCommand("ovoz", "Matnni ovozga aylantirish"),
+            BotCommand("matn_tuzat", "Imlo va uslubni tuzatish"),
             BotCommand("new", "Suhbatni tozalash"),
             BotCommand("help", "Yordam va aloqa"),
         ]
@@ -748,6 +1014,12 @@ def main():
     app.add_handler(CommandHandler("referat", forced("referat", "Mavzuni yozing. Masalan: /referat Ekologiya")))
     app.add_handler(CommandHandler("test", forced("test", "Mavzuni yozing. Masalan: /test Tarix 7-sinf 10 ta")))
     app.add_handler(CommandHandler("tarjima", tarjima_cmd))
+    app.add_handler(CommandHandler("kod", text_cmd(do_kod, "Nima kerakligini yozing. Masalan: /kod index.html sayt, ko'k rangda\n\nXatoni topish uchun kod faylini yuboring va izohga /kod yozing.")))
+    app.add_handler(CommandHandler("prompt", text_cmd(do_prompt, "Nima uchun prompt kerak? Masalan: /prompt tog'dagi qasr rasmi uchun")))
+    app.add_handler(CommandHandler("xat", text_cmd(do_xat, "Qanday xat kerak? Masalan: /xat direktorga ta'til arizasi")))
+    app.add_handler(CommandHandler("ovoz", text_cmd(do_ovoz, "Matn yozing. Masalan: /ovoz Salom, yaxshimisiz\nErkak ovozi: /ovoz erkak: Salom")))
+    app.add_handler(CommandHandler("matn_tuzat", text_cmd(do_tuzat, "Matnni yozing yoki xabarga reply qilib /matn_tuzat yozing.")))
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"(?i)^/kod"), on_code_file))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.IMAGE, on_image_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
