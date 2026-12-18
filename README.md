@@ -5,7 +5,10 @@ Telegram AI yordamchi bot (Python + Google Gemini).
 ## Imkoniyatlar
 - 📸 **Rasm → yechim**: matematika, fizika, kimyo va boshqa fanlardan misol rasmini yuboring, bot qadamma-qadam yechadi.
 - 📊 **Slayd**: `Slayd kerak: Mavzu` yoki `/slayd Mavzu` → 8 ta slaydli `.pptx` fayl.
-- 🌐 **Sayt**: `Sayt kerak: ...` yoki `/sayt tavsif` → tayyor `index.html`.
+- 🌐 **Sayt**: `Sayt kerak: ...` yoki `/website tavsif` → tayyor `index.html`.
+- 🎨 **Rasm tahrirlash / yaratish**: rasm yuborib "yoniga qiz qo'sh", "mashinani o'chir" deb yozing yoki `/rasm tavsif`.
+- 📝 **Referat** (`/referat mavzu`, Word fayl), ✅ **Test** (`/test mavzu`, Telegram quiz), 🌍 **Tarjima** (`/tarjima matn`).
+- 🧠 **Xotira**: bot oldingi gaplar va oxirgi rasmni eslab qoladi (`/new` — tozalash).
 - 💬 Oddiy savollarga javob.
 
 ## Kerakli kalitlar (Environment Variables)
@@ -13,8 +16,9 @@ Telegram AI yordamchi bot (Python + Google Gemini).
 |---|---|
 | `BOT_TOKEN` | Telegram @BotFather |
 | `GEMINI_API_KEY` | https://aistudio.google.com/apikey (bepul) |
-| `GEMINI_MODEL` | ixtiyoriy, standart `gemini-2.5-flash` |
+| `GEMINI_MODEL` | ixtiyoriy, standart `gemini-3.8-flash` |
 | `PYTHON_VERSION` | Render uchun: `3.12.3` |
+| `IMAGE_MODEL` | ixtiyoriy, rasm modeli (standart `gemini-nano-banana-3`, pullik tarif kerak) |
 
 ## Kompyuterda ishga tushirish
 ```bash
