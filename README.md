@@ -8,6 +8,7 @@ Telegram AI yordamchi bot (Python + Google Gemini).
 - 🌐 **Sayt**: `Sayt kerak: ...` yoki `/website tavsif` → tayyor `index.html`.
 - 🎨 **Rasm tahrirlash / yaratish**: rasm yuborib "yoniga qiz qo'sh", "mashinani o'chir" deb yozing yoki `/rasm tavsif`.
 - 📝 **Referat** (`/referat mavzu`, Word fayl), ✅ **Test** (`/test mavzu`, Telegram quiz), 🌍 **Tarjima** (`/tarjima matn`).
+- 🧑‍💻 **Kod** (`/kod ...`), 💡 **Prompt** (`/prompt ...`), 📄 **Xat/ariza/email** (`/xat ...`), ✍️ **Matn tuzatish** (`/matn_tuzat ...`), 🔊 **Ovoz** (`/ovoz matn`, o'zbek/rus/ingliz/turk).
 - 🧠 **Xotira**: bot oldingi gaplar va oxirgi rasmni eslab qoladi (`/new` — tozalash).
 - 💬 Oddiy savollarga javob.
 
@@ -37,3 +38,4 @@ python bot.py
   har 5 daqiqada ping qo'ying.
 
 > ⚠️ Tokenlarni hech qachon GitHub'ga yozmang. Faqat Render Environment Variables ichida saqlang.
+
