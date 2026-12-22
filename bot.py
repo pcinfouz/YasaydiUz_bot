@@ -79,9 +79,21 @@ Navbar, hero, 3-5 mazmunli bo'lim, footer. Tugma va menyular ishlasin. Matn o'zb
 PLAN_SYSTEM = """Sen mahsulot dizaynerisan. Sayt tavsifi bo'yicha batafsil reja yoz: auditoriya, bo'limlar va
 ularning haqiqiy matnlari, rang palitrasi, shriftlar, interaktiv funksiyalar, mobil ko'rinish. Faqat reja."""
 
-REVIEW_SYSTEM = SITE_SYSTEM + """
-Senga tayyor kod beriladi. Uni qattiq tekshir: JS xatolari, ishlamaydigan tugmalar, mobil ko'rinish,
-kontrast, bo'sh joylar. Tuzatib va boyitib, TO'LIQ index.html ni qaytar. Qisqartirma."""
+PRO_RULES = """Sen senior front-end dasturchisan. Katta, boy, professional veb-sayt qismma-qism yozilyapti.
+Sayt bitta faylda, lekin ko'p sahifali (#home, #catalog, #product, #cart, #about, #contact kabi,
+mavzuga moslab). Kodni qisqartirma, "..." yozma. Tashqi rasm yo'q: batafsil inline SVG va gradient.
+Matn o'zbekcha (boshqa til so'ralmasa). Faqat so'ralgan qismni qaytar, izohsiz."""
+
+PRO_PARTS = [
+    ("dizayn", "FAQAT CSS qaytar (<style> tegisiz). To'liq dizayn tizimi: ranglar, tipografiya, barcha "
+               "sahifa va komponentlar, hover, animatsiyalar, tungi rejim, mobil va planshet. Kamida 800 qator."),
+    ("sahifalar", "FAQAT <body> ichidagi HTML qaytar (<script> va <body> tegisiz), berilgan CSS klasslari bilan. "
+                  "Kamida 6 sahifa, har birida bir nechta boy bo'lim; kamida 12 ta mahsulot yoki element, "
+                  "sharhlar, FAQ, aloqa formasi."),
+    ("funksiyalar", "FAQAT JavaScript qaytar (<script> tegisiz), berilgan HTML id va klasslari bilan. "
+                    "Sahifalar almashinuvi, qidiruv, filtr, saralash, savat, modal oyna, forma tekshiruvi, "
+                    "tungi rejim, localStorage (try/catch bilan). Hamma tugma ishlasin."),
+]
 
 TRANSLATE_SYSTEM = """Sen tarjimonsan. O'zbekcha matnni ingliz va rus tiliga, boshqa tildagini o'zbekchaga
 tarjima qil. Faqat tarjima (kerak bo'lsa EN: / RU: bilan)."""
@@ -302,7 +314,7 @@ async def site_menu(update: Update, brief: str):
         "🌐 Qaysi usulda yasaymiz?",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⚡ Tez (~1 daqiqa)", callback_data="site:fast")],
-            [InlineKeyboardButton("💎 Mukammal (bir necha daqiqa)", callback_data="site:pro")],
+            [InlineKeyboardButton("💎 Mukammal (5-10 daqiqagacha)", callback_data="site:pro")],
         ]))
 
 
@@ -312,23 +324,26 @@ async def do_site(update: Update, brief: str, pro: bool):
         html = await ask(f"Sayt tavsifi: {brief}", SITE_SYSTEM, max_tokens=12000,
                          temperature=0.7, timeout=100, think="LOW")
     else:
-        await status.edit_text("💎 1/3: reja tuzilyapti...")
-        plan = await ask(f"Sayt tavsifi: {brief}", PLAN_SYSTEM, timeout=180, think="HIGH")
-        await status.edit_text("💎 2/3: kod yozilyapti (eng uzun bosqich)...")
-        html = await ask(f"Sayt tavsifi: {brief}\n\nReja:\n{plan}", SITE_SYSTEM,
-                         max_tokens=40000, temperature=0.7, timeout=420, think="HIGH")
-        await status.edit_text("💎 3/3: tekshirilyapti va sayqallanyapti...")
-        try:
-            better = strip_fences(await ask(html, REVIEW_SYSTEM, max_tokens=40000,
-                                            timeout=420, think="MEDIUM"))
-            if "</html>" in better.lower():
-                html = better
-        except Exception as e:  # noqa: BLE001
-            log.warning("Sayqallash bosqichi xato: %r", e)
+        await status.edit_text("💎 1/4: reja tuzilyapti...")
+        context = f"Sayt tavsifi: {brief}\n\nReja:\n" + await ask(
+            f"Sayt tavsifi: {brief}", PLAN_SYSTEM, timeout=180, think="MEDIUM")
+        done = []
+        for i, (name, task) in enumerate(PRO_PARTS, start=2):
+            await status.edit_text(f"💎 {i}/4: {name} yozilyapti...")
+            part = strip_fences(await ask(
+                f"{context}\n\nVazifa: {task}", PRO_RULES, max_tokens=60000,
+                temperature=0.6, timeout=420, think="MEDIUM"))
+            done.append(part)
+            context += f"\n\nTayyor {name}:\n{part}"
+        css, body, js = done
+        html = ('<!DOCTYPE html>\n<html lang="uz">\n<head>\n<meta charset="utf-8">\n'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+                f"<title>Sayt</title>\n<style>\n{css}\n</style>\n</head>\n<body>\n{body}\n"
+                f"<script>\n{js}\n</script>\n</body>\n</html>")
     html = strip_fences(html)
     await update.effective_message.reply_document(
         document=io.BytesIO(html.encode("utf-8")), filename="index.html",
-        caption="✅ Tayyor! Yuklab olib brauzerda oching.")
+        caption=f"✅ Tayyor ({len(html.encode()) // 1024} KB)! Yuklab olib brauzerda oching.")
     await status.delete()
     remember(update.effective_chat.id, brief, "[sayt tayyorlandi]")
 
