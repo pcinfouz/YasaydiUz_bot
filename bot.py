@@ -5,6 +5,7 @@ Rasm yechish, rasm yaratish/tahrirlash, /website (Tez | Mukammal), /ovoz (4 ovoz
 """
 import asyncio
 import base64
+import html
 import io
 import json
 import logging
@@ -48,7 +49,7 @@ TTS_MODELS = _list("TTS_MODELS", "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts
 # Rasm: Cloudflare (bepul kunlik limit) yoki Gemini (pullik)
 # Account ID maxfiy emas: shu qo'shtirnoq ichiga yozsa bo'ladi.
 # TOKEN esa maxfiy: uni kodga YOZMANG, faqat Render'dagi Environment'ga qo'ying.
-CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip() or ""
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip() or "8a3517737b77a04ced1454f7529fe01b"
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
 ADMIN = os.getenv("ADMIN_USERNAME", "berdaliyav").lower()  # /tekshir faqat unga
 CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b")
@@ -190,10 +191,12 @@ async def cf_image(prompt: str, image: bytes | None) -> bytes:
 
 
 async def make_image(prompt: str, image: bytes | None = None) -> bytes:
+    reason = "CF_ACCOUNT_ID kiritilmagan" if not CF_ACCOUNT_ID else "CF_API_TOKEN kiritilmagan"
     if CF_ACCOUNT_ID and CF_API_TOKEN:
         try:
             return await cf_image(prompt, image)
         except Exception as e:  # noqa: BLE001
+            reason = str(e) or type(e).__name__
             log.warning("Cloudflare rasm xato: %r", e)
     parts = [types.Part.from_bytes(data=image, mime_type="image/jpeg")] if image else []
     parts.append(types.Part.from_text(text=prompt))
@@ -209,7 +212,7 @@ async def make_image(prompt: str, image: bytes | None = None) -> bytes:
                         return part.inline_data.data
         except Exception as e:  # noqa: BLE001
             log.warning("Rasm xato (%s): %r", model, e)
-    raise RuntimeError("IMAGE_FAIL")
+    raise RuntimeError(f"IMAGE_FAIL: {reason}")
 
 
 # ----------------------------------------------------------------- XOTIRA
@@ -255,8 +258,21 @@ async def safe(update: Update, coro):
         log.exception("Xatolik: %s", e)
         msg = "😕 Xatolik yuz berdi. Birozdan keyin qayta urinib ko'ring."
         if "IMAGE_FAIL" in str(e):
-            msg = "🎨 Rasm xizmati hozir ishlamayapti (limit tugagan bo'lishi mumkin). @berdaliyav"
+            msg = "🎨 Rasm xizmati hozir ishlamayapti. Keyinroq urinib ko'ring: @berdaliyav"
+            if is_admin(update):
+                msg += "\n\n🔧 Sabab: " + hide_secrets(str(e))[:600]
         await update.effective_message.reply_text(msg)
+
+
+def is_admin(update: Update) -> bool:
+    return (update.effective_user.username or "").lower() == ADMIN
+
+
+def hide_secrets(text: str) -> str:
+    for secret in (BOT_TOKEN, GEMINI_API_KEY, CF_API_TOKEN):
+        if secret:
+            text = text.replace(secret, "***")
+    return text
 
 
 # ----------------------------------------------------------------- AMALLAR
@@ -384,6 +400,8 @@ async def ffmpeg(args, data, out_ext):
 
 async def gemini_tts(text: str, voice: str, style: str) -> bytes:
     """Gemini 3.8 TTS: WAV qaytaradi."""
+    style += (", speaking spontaneously like a real human, natural pauses and breathing, "
+              "lively intonation, never robotic or like reading aloud, native Uzbek pronunciation")
     part = types.Part(text=text, speech_metadata=types.SpeechMetadata(style=style))
     cfg = types.GenerateContentConfig(
         response_modalities=["AUDIO"],
@@ -426,9 +444,11 @@ async def do_ovoz(update: Update, key: str, text: str):
     note = ""
     try:
         audio = await gemini_tts(text, voice, style)
-    except RuntimeError:
+    except RuntimeError as e:
         audio = await edge_voice(text, backup)
         note = " (zaxira ovoz: asosiy ovoz ishlamadi)"
+        if is_admin(update):
+            note += "\n🔧 " + hide_secrets(str(e))[:500]
     ogg = await ffmpeg(["-c:a", "libopus", "-b:a", "48k"], audio, "ogg")
     await update.effective_message.reply_voice(voice=io.BytesIO(ogg), caption=f"{name}{note}")
 
@@ -517,24 +537,30 @@ async def dispatch(update: Update, text: str, image: bytes | None = None):
 
 # ----------------------------------------------------------------- HANDLERLAR
 START_TEXT = (
-    "👋 Assalomu alaykum! Men Yasaydi Bot 🤖\n\n"
-    "📸 Misol rasmini yuboring — yechib beraman\n"
-    "🖼 Rasm yuborib, nimani o'zgartirishni yozing\n"
-    "🎨 /rasm tavsif — yangi rasm\n"
-    "🌐 /website tavsif — sayt (Tez yoki Mukammal)\n"
-    "🔊 /ovoz matn — 4 xil ovoz\n"
-    "⭕ /round — videoni dumaloq qilish (video izohiga yoki reply qilib)\n"
-    "✅ /test mavzu — quiz\n"
-    "🌍 /tarjima matn\n"
-    "✍️ /matn_tuzat matn\n"
-    "📄 /xat so'rov — ariza, xat, email\n"
-    "🔄 /new — suhbatni tozalash\n\n"
+    "✨ <b>Assalomu alaykum, {name}!</b>\n"
+    "Men <b>Yasaydi Bot</b> 🤖 — g'oyangizni yozing, men yasab beraman.\n\n"
+    "🎨 <b>IJOD</b>\n"
+    "├ /rasm — so'zdan rasm chizish\n"
+    "├ rasm yuboring — tahrirlab beraman\n"
+    "├ /ovoz — matnni 4 xil ovozda o'qish\n"
+    "└ /round — dumaloq video\n\n"
+    "💻 <b>SAYT</b>\n"
+    "└ /website — ⚡ tez yoki 💎 mukammal\n\n"
+    "📚 <b>O'QISH VA ISH</b>\n"
+    "├ 📸 misol rasmi — qadamma-qadam yechim\n"
+    "├ /test — quiz savollari\n"
+    "├ /tarjima — tarjima\n"
+    "├ /matn_tuzat — xatolarni tuzatish\n"
+    "└ /xat — ariza, xat, email\n\n"
+    "💡 <i>Masalan:</i> <code>/rasm tog' etagida o'ynayotgan bola</code>\n\n"
+    "🔄 /new — yangidan boshlash\n"
     "🆘 Yordam: @berdaliyav"
 )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(START_TEXT)
+    name = html.escape(update.effective_user.first_name or "do'stim")
+    await update.effective_message.reply_text(START_TEXT.format(name=name), parse_mode="HTML")
 
 
 async def new_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -637,7 +663,7 @@ async def post_init(app: Application):
 # ----------------------------------------------------------------- TEKSHIRUV
 async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Qaysi xizmat ishlayotganini va xato sababini ko'rsatadi (faqat admin)."""
-    if (update.effective_user.username or "").lower() != ADMIN:
+    if not is_admin(update):
         return
     msg = update.effective_message
     await msg.reply_text("🔍 Tekshiryapman...")
@@ -657,10 +683,7 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await check()
             lines.append(f"✅ {name}")
         except Exception as e:  # noqa: BLE001
-            error = str(e)
-            for secret in (BOT_TOKEN, GEMINI_API_KEY, CF_API_TOKEN):
-                if secret:
-                    error = error.replace(secret, "***")
+            error = hide_secrets(str(e))
             lines.append(f"❌ {name}: {error[:600]}")
     await msg.reply_text("\n\n".join(lines))
 
