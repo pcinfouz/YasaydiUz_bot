@@ -46,8 +46,11 @@ FAST_MODEL = os.getenv("FAST_MODEL", "gemini-3.5-flash-lite")
 FAST_CHAIN = list(dict.fromkeys([FAST_MODEL, *FALLBACKS, MODEL]))
 TTS_MODELS = _list("TTS_MODELS", "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts")
 # Rasm: Cloudflare (bepul kunlik limit) yoki Gemini (pullik)
-CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "")
-CF_API_TOKEN = os.getenv("CF_API_TOKEN", "")
+# Account ID maxfiy emas: shu qo'shtirnoq ichiga yozsa bo'ladi.
+# TOKEN esa maxfiy: uni kodga YOZMANG, faqat Render'dagi Environment'ga qo'ying.
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip() or ""
+CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
+ADMIN = os.getenv("ADMIN_USERNAME", "berdaliyav").lower()  # /tekshir faqat unga
 CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b")
 IMAGE_MODELS = _list("IMAGE_MODELS", "gemini-nano-banana-2.1,gemini-3.1-flash-image")
 PORT = int(os.getenv("PORT", "10000"))
@@ -181,7 +184,8 @@ async def cf_image(prompt: str, image: bytes | None) -> bytes:
     form["width"], form["height"] = (None, str(w)), (None, str(h))
     async with httpx.AsyncClient(timeout=120) as http:
         r = await http.post(url, headers={"Authorization": f"Bearer {CF_API_TOKEN}"}, files=form)
-    r.raise_for_status()
+    if r.status_code != 200:
+        raise RuntimeError(f"Cloudflare {r.status_code}: {r.text[:300]}")
     return base64.b64decode(r.json()["result"]["image"])
 
 
@@ -349,11 +353,15 @@ async def do_site(update: Update, brief: str, pro: bool):
 
 
 # ----------------------------------------------------------------- OVOZ
-VOICES = {  # tugma: (nom, Gemini ovozi, zaxira edge-tts ovozi)
-    "1": ("👩 Madina", "Kore", "uz-UZ-MadinaNeural"),
-    "2": ("👩 Nilufar", "Aoede", "uz-UZ-MadinaNeural"),
-    "3": ("👨 Sardor", "Charon", "uz-UZ-SardorNeural"),
-    "4": ("👨 Jasur", "Puck", "uz-UZ-SardorNeural"),
+VOICES = {  # tugma: nom, Gemini ovozi, uslub, zaxira (edge-tts ovozi, tezlik, balandlik)
+    "1": ("👩 Madina", "Kore", "calm, clear young woman, natural everyday speech",
+          ("uz-UZ-MadinaNeural", "+0%", "+0Hz")),
+    "2": ("👩 Nilufar", "Leda", "cheerful, lively girl, smiling, a bit faster",
+          ("uz-UZ-MadinaNeural", "+8%", "+25Hz")),
+    "3": ("👨 Sardor", "Charon", "deep, slow, confident adult man, like a narrator",
+          ("uz-UZ-SardorNeural", "-5%", "-15Hz")),
+    "4": ("👨 Jasur", "Puck", "energetic young man, friendly, casual talk",
+          ("uz-UZ-SardorNeural", "+8%", "+15Hz")),
 }
 
 
@@ -374,29 +382,35 @@ async def ffmpeg(args, data, out_ext):
         return await asyncio.to_thread(run_ffmpeg, args, data, out_ext)
 
 
-async def gemini_tts(text: str, voice: str) -> bytes:
+async def gemini_tts(text: str, voice: str, style: str) -> bytes:
+    """Gemini 3.8 TTS: WAV qaytaradi."""
+    part = types.Part(text=text, speech_metadata=types.SpeechMetadata(style=style))
     cfg = types.GenerateContentConfig(
         response_modalities=["AUDIO"],
-        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
-            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice))))
+        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(voice=voice)))
+    last = None
     for model in TTS_MODELS:
         try:
             r = await asyncio.wait_for(client.aio.models.generate_content(
-                model=model, contents=text, config=cfg), timeout=60)
-            inline = r.candidates[0].content.parts[0].inline_data
-            data = inline.data
-            if "l16" in (inline.mime_type or "").lower() or "pcm" in (inline.mime_type or "").lower():
-                buf = io.BytesIO()
-                with wave.open(buf, "wb") as w:
-                    w.setnchannels(1)
-                    w.setsampwidth(2)
-                    w.setframerate(24000)
-                    w.writeframes(data)
-                data = buf.getvalue()
-            return data
+                model=model, contents=[types.Content(role="user", parts=[part])], config=cfg),
+                timeout=60)
+            data = r.candidates[0].content.parts[0].inline_data.data
+            if data:
+                return data
+            last = RuntimeError(f"{model}: bo'sh audio")
         except Exception as e:  # noqa: BLE001
+            last = e
             log.warning("TTS xato (%s): %r", model, e)
-    raise RuntimeError("TTS_FAIL")
+    raise RuntimeError(f"TTS_FAIL: {last}")
+
+
+async def edge_voice(text: str, settings: tuple) -> bytes:
+    voice, rate, pitch = settings
+    buf = bytearray()
+    async for ch in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
+        if ch["type"] == "audio":
+            buf.extend(ch["data"])
+    return bytes(buf)
 
 
 async def voice_menu(update: Update, text: str):
@@ -407,17 +421,14 @@ async def voice_menu(update: Update, text: str):
 
 
 async def do_ovoz(update: Update, key: str, text: str):
-    name, voice, backup = VOICES[key]
+    name, voice, style, backup = VOICES[key]
     await action_bar(update, ChatAction.RECORD_VOICE)
     note = ""
     try:
-        audio = await gemini_tts(text, voice)
+        audio = await gemini_tts(text, voice, style)
     except RuntimeError:
-        buf = bytearray()
-        async for ch in edge_tts.Communicate(text, backup).stream():
-            if ch["type"] == "audio":
-                buf.extend(ch["data"])
-        audio, note = bytes(buf), " (zaxira ovoz)"
+        audio = await edge_voice(text, backup)
+        note = " (zaxira ovoz: asosiy ovoz ishlamadi)"
     ogg = await ffmpeg(["-c:a", "libopus", "-b:a", "48k"], audio, "ogg")
     await update.effective_message.reply_voice(voice=io.BytesIO(ogg), caption=f"{name}{note}")
 
@@ -623,6 +634,37 @@ async def post_init(app: Application):
     ]])
 
 
+# ----------------------------------------------------------------- TEKSHIRUV
+async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Qaysi xizmat ishlayotganini va xato sababini ko'rsatadi (faqat admin)."""
+    if (update.effective_user.username or "").lower() != ADMIN:
+        return
+    msg = update.effective_message
+    await msg.reply_text("🔍 Tekshiryapman...")
+
+    async def cf_check():
+        if not (CF_ACCOUNT_ID and CF_API_TOKEN):
+            raise RuntimeError("CF_ACCOUNT_ID yoki CF_API_TOKEN qo'yilmagan")
+        await cf_image("a red apple", None)
+
+    lines = []
+    for name, check in (
+        ("Gemini matn", lambda: ask("Salom", "Qisqa javob ber", models=[FAST_MODEL], timeout=30)),
+        ("Gemini ovoz", lambda: gemini_tts("Salom", "Kore", "calm")),
+        ("Cloudflare rasm", cf_check),
+    ):
+        try:
+            await check()
+            lines.append(f"✅ {name}")
+        except Exception as e:  # noqa: BLE001
+            error = str(e)
+            for secret in (BOT_TOKEN, GEMINI_API_KEY, CF_API_TOKEN):
+                if secret:
+                    error = error.replace(secret, "***")
+            lines.append(f"❌ {name}: {error[:600]}")
+    await msg.reply_text("\n\n".join(lines))
+
+
 # ----------------------------------------------------------------- RENDER HEALTH
 class Health(BaseHTTPRequestHandler):
     def do_HEAD(self):
@@ -655,6 +697,7 @@ def main():
     ]:
         app.add_handler(CommandHandler(names, command(run, usage)))
     app.add_handler(CommandHandler("round", round_cmd))
+    app.add_handler(CommandHandler("tekshir", check_cmd))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
