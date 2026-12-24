@@ -15,7 +15,10 @@ import tempfile
 import threading
 import wave
 from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from time import monotonic
+from urllib.parse import quote
 
 import edge_tts
 import httpx
@@ -23,11 +26,12 @@ import imageio_ffmpeg
 from google import genai
 from google.genai import types
 from PIL import Image
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
+                      InputMediaDocument, Update)
 from telegram.constants import ChatAction
 from telegram.ext import (
-    Application, CallbackQueryHandler, CommandHandler, ContextTypes,
-    MessageHandler, filters,
+    Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
+    ContextTypes, MessageHandler, TypeHandler, filters,
 )
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -55,12 +59,16 @@ ADMIN = os.getenv("ADMIN_USERNAME", "berdaliyav").lower()  # /tekshir faqat unga
 CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b")
 IMAGE_MODELS = _list("IMAGE_MODELS", "gemini-nano-banana-2.1,gemini-3.1-flash-image")
 PORT = int(os.getenv("PORT", "10000"))
+ADMIN_ID = int(os.getenv("ADMIN_ID") or 0)  # botga /id yozib bilib oling
+CHANNEL = os.getenv("CHANNEL", "@sportup_uz")  # bot shu kanalda ADMIN bo'lishi shart
+PRICE = os.getenv("PRICE", "25 000 so'm / oy")
 HISTORY_LIMIT = 14
 MAX_CHATS = 80
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 FFMPEG_LOCK = asyncio.Semaphore(1)  # Render xotirasi uchun bittadan
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+# TTS faqat v1beta da ishlaydi (kutubxona standarti v1)
+client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
 
 # ----------------------------------------------------------------- PROMPTLAR
 IDENTITY = """Sening isming: Yasaydi Bot. Seni Berdaliyav (@berdaliyav) dasturchi yaratgan.
@@ -265,7 +273,8 @@ async def safe(update: Update, coro):
 
 
 def is_admin(update: Update) -> bool:
-    return (update.effective_user.username or "").lower() == ADMIN
+    user = update.effective_user
+    return (user.username or "").lower() == ADMIN or (ADMIN_ID != 0 and user.id == ADMIN_ID)
 
 
 def hide_secrets(text: str) -> str:
@@ -275,7 +284,273 @@ def hide_secrets(text: str) -> str:
     return text
 
 
+# ----------------------------------------------------------------- TARIF VA LIMITLAR
+TZ = timezone(timedelta(hours=5))  # Toshkent
+DB_FILE = "yasaydi_db.json"
+LIMITS = {  # tur: (nomi, oddiy, premium) — kunlik, har bir foydalanuvchiga
+    "image": ("🎨 Rasm", 2, 10),
+    "site": ("🌐 Sayt", 5, 15),
+    "voice": ("🔊 Ovoz", 50, 100),
+    "round": ("⭕ Dumaloq video", 5, 20),
+    "solve": ("📸 Misol yechish", 10, 50),
+    "chat": ("💬 Savol-javob", 30, 200),
+    "test": ("✅ Test", 5, 20),
+    "tarjima": ("🌍 Tarjima", 30, 100),
+    "tuzat": ("✍️ Matn tuzatish", 30, 100),
+    "xat": ("📄 Xat, ariza", 10, 30),
+}
+DB = {"premium": {}, "day": "", "used": {}}  # premium: {id: tugash sanasi}
+DBS = {"ready": False, "dirty": False, "msg": None, "task": None}
+DB_LOCK = asyncio.Lock()
+SUB_CACHE: dict = {}
+
+
+def today() -> str:
+    return datetime.now(TZ).date().isoformat()
+
+
+def is_premium(uid: int) -> bool:
+    return DB["premium"].get(str(uid), "") >= today()
+
+
+def usage(uid: int) -> dict:
+    if DB["day"] != today():
+        DB["day"], DB["used"] = today(), {}
+    return DB["used"].setdefault(str(uid), {})
+
+
+def limited(kind):
+    """Funksiyaga kunlik limit qo'yadi. Xato bo'lsa urinish qaytariladi."""
+    def wrap(func):
+        async def run(update, *args, **kwargs):
+            k = kind(args, kwargs) if callable(kind) else kind
+            uid = update.effective_user.id
+            if not is_admin(update):
+                used = usage(uid)
+                label, free, prem = LIMITS[k]
+                top = prem if is_premium(uid) else free
+                if used.get(k, 0) >= top:
+                    await update.effective_message.reply_text(
+                        f"⛔️ {label}: bugungi limit tugadi ({top} ta).\nErtaga yangilanadi."
+                        + ("" if is_premium(uid) else f"\n\n💎 Premiumda: {prem} ta"),
+                        reply_markup=None if is_premium(uid) else buy_keyboard(uid))
+                    return
+                used[k] = used.get(k, 0) + 1
+                DBS["dirty"] = True
+            ok = False
+            try:
+                ok = await func(update, *args, **kwargs) is not False
+            finally:
+                if not ok and not is_admin(update):
+                    used = usage(uid)
+                    used[k] = max(0, used.get(k, 0) - 1)
+        return run
+    return wrap
+
+
+def buy_keyboard(uid: int):
+    text = quote(f"Assalomu alaykum! Premium sotib olmoqchiman. ID: {uid}")
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"💳 Sotib olish — {PRICE}", url=f"https://t.me/berdaliyav?text={text}")]])
+
+
+def plans_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("💎 Premium", callback_data="plan:premium"),
+                                  InlineKeyboardButton("🆓 Oddiy", callback_data="plan:free")]])
+
+
+def plan_text(premium: bool) -> str:
+    head = f"💎 PREMIUM — {PRICE}" if premium else "🆓 ODDIY — bepul"
+    rows = "\n".join(f"{label}: {prem if premium else free} ta" for label, free, prem in LIMITS.values())
+    tail = ("Sotib olish uchun tugmani bosing 👇" if premium
+            else "Shu chatning o'zida foydalanavering 👇")
+    return f"{head}\n\nBir kunda:\n{rows}\n\n{tail}"
+
+
+async def plans_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    status = f"💎 Premium ({DB['premium'][str(uid)]} gacha)" if is_premium(uid) else "🆓 Oddiy"
+    await update.effective_message.reply_text(f"Sizning tarifingiz: {status}\n\nTarifni tanlang:",
+                                              reply_markup=plans_keyboard())
+
+
+async def limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    used, premium = usage(uid), is_premium(uid)
+    rows = "\n".join(f"{label}: {max(0, (p if premium else f) - used.get(k, 0))} ta qoldi"
+                     for k, (label, f, p) in LIMITS.items())
+    await update.effective_message.reply_text(f"📊 Bugungi limitingiz:\n\n{rows}")
+
+
+async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(f"Sizning ID: {update.effective_user.id}")
+
+
+# ----------------------------------------------------------------- SAQLASH
+# Render bepul tarifida fayllar o'chib ketadi, shuning uchun baza admin chatida
+# qadab qo'yilgan (pin) faylda saqlanadi.
+async def load_db(bot):
+    if not ADMIN_ID or DBS["ready"]:
+        return
+    async with DB_LOCK:
+        try:
+            pinned = (await bot.get_chat(ADMIN_ID)).pinned_message
+            if pinned is not None:
+                doc = getattr(pinned, "document", None)
+                if not doc or doc.file_name != DB_FILE:
+                    log.warning("Admin chatida boshqa xabar qadalgan: baza o'qilmadi")
+                    return
+                raw = await (await bot.get_file(doc.file_id)).download_as_bytearray()
+                old = json.loads(bytes(raw))
+                DB["premium"] = {**old.get("premium", {}), **DB["premium"]}
+                if old.get("day") == today():
+                    DB["day"], DB["used"] = today(), {**old.get("used", {}), **usage_all()}
+                DBS["msg"] = pinned.message_id
+            DBS["ready"] = True
+        except Exception as e:  # noqa: BLE001
+            log.warning("Bazani o'qishda xato: %r", e)
+
+
+def usage_all() -> dict:
+    return DB["used"] if DB["day"] == today() else {}
+
+
+async def save_db(bot) -> bool:
+    await load_db(bot)
+    if not DBS["ready"]:
+        return False
+    async with DB_LOCK:
+        if not DBS["dirty"]:
+            return True
+        DBS["dirty"] = False
+        try:
+            file = InputFile(io.BytesIO(json.dumps(DB).encode()), filename=DB_FILE)
+            if DBS["msg"]:
+                await bot.edit_message_media(chat_id=ADMIN_ID, message_id=DBS["msg"],
+                                             media=InputMediaDocument(file))
+            else:
+                m = await bot.send_document(ADMIN_ID, file, disable_notification=True,
+                                            caption="🗄 Bot bazasi. O'chirmang va boshqa xabarni qadamang.")
+                await bot.pin_chat_message(ADMIN_ID, m.message_id, disable_notification=True)
+                DBS["msg"] = m.message_id
+            return True
+        except Exception as e:  # noqa: BLE001
+            DBS["dirty"] = True
+            log.warning("Bazani saqlashda xato: %r", e)
+            return False
+
+
+async def save_loop(bot):
+    while True:
+        await asyncio.sleep(60)
+        await save_db(bot)
+
+
+async def post_stop(app: Application):
+    if DBS["task"]:
+        DBS["task"].cancel()
+    await save_db(app.bot)
+
+
+# ----------------------------------------------------------------- ADMIN
+async def premium_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/premium_ber ID [kun]  |  /premium_ol ID"""
+    if not is_admin(update):
+        return
+    msg = update.effective_message
+    give = msg.text.startswith("/premium_ber")
+    try:
+        uid = int(context.args[0])
+        days = int(context.args[1]) if give and len(context.args) > 1 else 30
+    except (IndexError, ValueError):
+        await msg.reply_text("Masalan: /premium_ber 123456789 30  yoki  /premium_ol 123456789")
+        return
+    await load_db(context.bot)
+    if give:  # amaldagi premium ustiga qo'shiladi
+        start_day = datetime.now(TZ).date() - timedelta(days=1)
+        if is_premium(uid):
+            start_day = date.fromisoformat(DB["premium"][str(uid)])
+        DB["premium"][str(uid)] = (start_day + timedelta(days=days)).isoformat()
+        text = f"✅ {uid}: premium {DB['premium'][str(uid)]} gacha."
+    else:
+        DB["premium"].pop(str(uid), None)
+        text = f"❎ {uid}: premium olib tashlandi."
+    DBS["dirty"] = True
+    if not await save_db(context.bot):
+        text += "\n⚠️ DIQQAT: saqlanmadi! ADMIN_ID ni tekshiring, aks holda qayta ishga tushganda o'chadi."
+    await msg.reply_text(text)
+    if give:
+        try:
+            await context.bot.send_message(uid, f"🎉 Premium yoqildi! {DB['premium'][str(uid)]} gacha.")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Foydalanuvchiga xabar bormadi: %r", e)
+
+
+async def stat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    active = [f"{u} — {d}" for u, d in DB["premium"].items() if d >= today()]
+    totals = {}
+    for used in usage_all().values():
+        for k, n in used.items():
+            totals[k] = totals.get(k, 0) + n
+    rows = "\n".join(f"{LIMITS[k][0]}: {n}" for k, n in totals.items()) or "hali yo'q"
+    await update.effective_message.reply_text(
+        (f"💎 Premium: {len(active)} ta\n" + "\n".join(active[:50])
+         + f"\n\n📊 Bugun:\n{rows}\n\n🗄 Saqlash: {'✅' if DBS['ready'] else '❌'}")[:4000])
+
+
+# ----------------------------------------------------------------- MAJBURIY OBUNA
+async def subscribed(bot, uid: int) -> bool:
+    if SUB_CACHE.get(uid, 0) > monotonic():
+        return True
+    try:
+        m = await bot.get_chat_member(CHANNEL, uid)
+    except Exception as e:  # noqa: BLE001  (bot kanalda admin bo'lmasa — hammani o'tkazadi)
+        log.warning("Obunani tekshirib bo'lmadi: %r", e)
+        return True
+    ok = m.status in ("member", "administrator", "creator") or (
+        m.status == "restricted" and m.is_member)
+    if ok:
+        SUB_CACHE[uid] = monotonic() + 600
+    return ok
+
+
+def sub_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL.lstrip('@')}")],
+        [InlineKeyboardButton("✅ Tasdiqlash", callback_data="sub:check")]])
+
+
+async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Har bir so'rovdan oldin obunani tekshiradi."""
+    user, q = update.effective_user, update.callback_query
+    if not user:
+        return
+    if q and q.data == "sub:check":
+        SUB_CACHE.pop(user.id, None)
+        if await subscribed(context.bot, user.id):
+            await q.answer("✅ Rahmat!")
+            await q.edit_message_text("✅ Obuna tasdiqlandi!")
+            await start(update, context)
+        else:
+            await q.answer("❌ Hali obuna bo'lmadingiz.", show_alert=True)
+        raise ApplicationHandlerStop
+    msg = update.effective_message
+    if is_admin(update) or (msg and (msg.text or "").startswith("/id")):
+        return
+    if await subscribed(context.bot, user.id):
+        return
+    if q:
+        await q.answer()
+    if msg:
+        await msg.reply_text(f"🔒 Botdan foydalanish uchun {CHANNEL} kanaliga obuna bo'ling, "
+                             "keyin «Tasdiqlash» tugmasini bosing.", reply_markup=sub_keyboard())
+    raise ApplicationHandlerStop
+
+
 # ----------------------------------------------------------------- AMALLAR
+@limited(lambda args, kwargs: "solve" if kwargs.get("solve") else "chat")
 async def do_chat(update: Update, text: str, img: bytes | None, solve=False):
     cid = update.effective_chat.id
     await action_bar(update, ChatAction.TYPING)
@@ -288,6 +563,7 @@ async def do_chat(update: Update, text: str, img: bytes | None, solve=False):
     await reply_long(update, ans)
 
 
+@limited("image")
 async def do_image(update: Update, prompt: str, img: bytes | None):
     cid = update.effective_chat.id
     await action_bar(update, ChatAction.UPLOAD_PHOTO)
@@ -302,6 +578,7 @@ async def do_image(update: Update, prompt: str, img: bytes | None):
         photo=io.BytesIO(data), caption="✅ Tayyor! Yana o'zgartirish kerak bo'lsa yozing.")
 
 
+@limited("test")
 async def do_test(update: Update, topic: str):
     m = re.search(r"(\d{1,2})\s*(?:ta|savol)\b", topic.lower())
     n = min(max(int(m.group(1)), 3), 10) if m else 5
@@ -338,6 +615,7 @@ async def site_menu(update: Update, brief: str):
         ]))
 
 
+@limited("site")
 async def do_site(update: Update, brief: str, pro: bool):
     status = await update.effective_message.reply_text("🌐 Sayt yozilyapti...")
     if not pro:
@@ -438,6 +716,7 @@ async def voice_menu(update: Update, text: str):
         "🔊 Ovozni tanlang:", reply_markup=InlineKeyboardMarkup([b[:2], b[2:]]))
 
 
+@limited("voice")
 async def do_ovoz(update: Update, key: str, text: str):
     name, voice, style, backup = VOICES[key]
     await action_bar(update, ChatAction.RECORD_VOICE)
@@ -463,10 +742,11 @@ def get_video(msg):
     return msg.video or msg.animation
 
 
+@limited("round")
 async def do_round(update: Update, video):
     if video.file_size and video.file_size > 20_000_000:
         await update.effective_message.reply_text("📁 Video 20 MB dan kichik bo'lsin.")
-        return
+        return False
     await action_bar(update, ChatAction.RECORD_VIDEO_NOTE)
     await update.effective_message.reply_text("⭕ Dumaloq video tayyorlanyapti...")
     f = await video.get_file()
@@ -553,6 +833,7 @@ START_TEXT = (
     "├ /matn_tuzat — xatolarni tuzatish\n"
     "└ /xat — ariza, xat, email\n\n"
     "💡 <i>Masalan:</i> <code>/rasm tog' etagida o'ynayotgan bola</code>\n\n"
+    "💎 /premium — tariflar · 📊 /limit — qolgan limit\n"
     "🔄 /new — yangidan boshlash\n"
     "🆘 Yordam: @berdaliyav"
 )
@@ -584,7 +865,8 @@ def command(run, usage: str):
     return handler
 
 
-def text_tool(system: str, temperature=0.3):
+def text_tool(kind: str, system: str, temperature=0.3):
+    @limited(kind)
     async def run(update: Update, text: str):
         await action_bar(update, ChatAction.TYPING)
         await reply_long(update, await ask(text, system, max_tokens=4000, temperature=temperature,
@@ -623,6 +905,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     kind, value = q.data.split(":", 1)
     s = st(update.effective_chat.id)
+    if kind == "plan":
+        premium = value == "premium"
+        await update.effective_message.reply_text(
+            plan_text(premium),
+            reply_markup=buy_keyboard(update.effective_user.id) if premium else None)
+        return
     if kind == "site":
         brief = s.pop("site", None)  # pop: ikki marta bosilsa takrorlanmaydi
         if brief:
@@ -651,11 +939,14 @@ async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(app: Application):
+    await load_db(app.bot)
+    DBS["task"] = asyncio.get_running_loop().create_task(save_loop(app.bot))
     await app.bot.set_my_commands([BotCommand(c, d) for c, d in [
         ("start", "Botni boshlash"), ("website", "Sayt: tez yoki mukammal"),
         ("rasm", "Yangi rasm"), ("ovoz", "Matnni ovozga (4 ovoz)"),
         ("round", "Dumaloq video"), ("test", "Test (quiz)"), ("tarjima", "Tarjima"),
         ("matn_tuzat", "Matnni tuzatish"), ("xat", "Xat, ariza, email"),
+        ("premium", "Tariflar"), ("limit", "Qolgan limit"),
         ("new", "Tozalash"), ("help", "Yordam"),
     ]])
 
@@ -673,8 +964,20 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             raise RuntimeError("CF_ACCOUNT_ID yoki CF_API_TOKEN qo'yilmagan")
         await cf_image("a red apple", None)
 
+    async def channel_check():
+        me = await context.bot.get_chat_member(CHANNEL, context.bot.id)
+        if me.status not in ("administrator", "creator"):
+            raise RuntimeError(f"bot {CHANNEL} kanalida admin emas")
+
+    async def db_check():
+        DBS["dirty"] = True
+        if not await save_db(context.bot):
+            raise RuntimeError("ADMIN_ID qo'yilmagan/noto'g'ri yoki chatda boshqa xabar qadalgan")
+
     lines = []
     for name, check in (
+        ("Majburiy obuna", channel_check),
+        ("Premium bazasi", db_check),
         ("Gemini matn", lambda: ask("Salom", "Qisqa javob ber", models=[FAST_MODEL], timeout=30)),
         ("Gemini ovoz", lambda: gemini_tts("Salom", "Kore", "calm")),
         ("Cloudflare rasm", cf_check),
@@ -706,17 +1009,23 @@ def main():
     srv = HTTPServer(("0.0.0.0", PORT), Health)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     app = (Application.builder().token(BOT_TOKEN).concurrent_updates(True)
-           .post_init(post_init).build())
+           .post_init(post_init).post_stop(post_stop).build())
+    app.add_handler(TypeHandler(Update, gate), group=-1)
     app.add_handler(CommandHandler(["start", "help"], start))
+    app.add_handler(CommandHandler(["premium", "tarif"], plans_cmd))
+    app.add_handler(CommandHandler("limit", limit_cmd))
+    app.add_handler(CommandHandler("id", id_cmd))
+    app.add_handler(CommandHandler(["premium_ber", "premium_ol"], premium_cmd))
+    app.add_handler(CommandHandler("stat", stat_cmd))
     app.add_handler(CommandHandler(["new", "yangi"], new_cmd))
     for names, run, usage in [
         (["website", "sayt"], site_menu, "Masalan: /website Kofe do'koni uchun sayt"),
         ("rasm", rasm_run, "Masalan: /rasm tog'da quyosh chiqishi"),
         ("ovoz", voice_menu, "Masalan: /ovoz Salom, yaxshimisiz"),
         ("test", do_test, "Masalan: /test Tarix 10 ta"),
-        ("tarjima", text_tool(TRANSLATE_SYSTEM, 0.2), "Masalan: /tarjima Hello"),
-        ("matn_tuzat", text_tool(TUZAT_SYSTEM), "Matn yozing yoki xabarga reply qiling."),
-        ("xat", text_tool(XAT_SYSTEM, 0.5), "Masalan: /xat direktorga ta'til arizasi"),
+        ("tarjima", text_tool("tarjima", TRANSLATE_SYSTEM, 0.2), "Masalan: /tarjima Hello"),
+        ("matn_tuzat", text_tool("tuzat", TUZAT_SYSTEM), "Matn yozing yoki xabarga reply qiling."),
+        ("xat", text_tool("xat", XAT_SYSTEM, 0.5), "Masalan: /xat direktorga ta'til arizasi"),
     ]:
         app.add_handler(CommandHandler(names, command(run, usage)))
     app.add_handler(CommandHandler("round", round_cmd))
@@ -731,3 +1040,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
