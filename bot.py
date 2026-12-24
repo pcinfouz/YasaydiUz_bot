@@ -841,7 +841,9 @@ START_TEXT = (
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = html.escape(update.effective_user.first_name or "do'stim")
-    await update.effective_message.reply_text(START_TEXT.format(name=name), parse_mode="HTML")
+    await update.effective_message.reply_text(
+        START_TEXT.format(name=name), parse_mode="HTML",
+        reply_markup=plans_keyboard())
 
 
 async def new_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1040,4 +1042,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
