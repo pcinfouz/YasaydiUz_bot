@@ -518,8 +518,8 @@ async def subscribed(bot, uid: int) -> bool:
 
 def sub_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL.lstrip('@')}")],
-        [InlineKeyboardButton("✅ Tasdiqlash", callback_data="sub:check")]])
+        [InlineKeyboardButton("📢 Obuna bo'lish", url=f"https://t.me/{CHANNEL.lstrip('@')}")],
+        [InlineKeyboardButton("✅ Obuna bo'ldim", callback_data="sub:check")]])
 
 
 async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -537,15 +537,17 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("❌ Hali obuna bo'lmadingiz.", show_alert=True)
         raise ApplicationHandlerStop
     msg = update.effective_message
-    if is_admin(update) or (msg and (msg.text or "").startswith("/id")):
+    if msg and (msg.text or "").startswith(("/id", "/tekshir")):
         return
     if await subscribed(context.bot, user.id):
         return
     if q:
         await q.answer()
     if msg:
-        await msg.reply_text(f"🔒 Botdan foydalanish uchun {CHANNEL} kanaliga obuna bo'ling, "
-                             "keyin «Tasdiqlash» tugmasini bosing.", reply_markup=sub_keyboard())
+        await msg.reply_text(
+            "⚠️ <b>Botdan foydalanish uchun majburiy kanalga obuna bo'ling</b>\n\n"
+            "Pastdagi tugma orqali obuna bo'ling, keyin tasdiqlash tugmasini bosing.",
+            parse_mode="HTML", reply_markup=sub_keyboard())
     raise ApplicationHandlerStop
 
 
