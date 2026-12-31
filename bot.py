@@ -30,6 +30,7 @@ from PIL import Image
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
                       InputMediaDocument, Update)
 from telegram.constants import ChatAction
+from telegram.error import BadRequest
 from telegram.ext import (
     Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
     ContextTypes, MessageHandler, TypeHandler, filters,
@@ -44,10 +45,17 @@ def _list(env: str, default: str):
     return [m.strip() for m in os.getenv(env, default).split(",") if m.strip()]
 
 
+SITE_MODELS = _list("SITE_MODELS", "z-ai/glm-5.3:free,openrouter/free")  # birinchisi ishlamasa, keyingisi
+
+
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 FALLBACKS = _list("GEMINI_FALLBACKS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+# OpenRouter (FAQAT /website uchun). Kalitni kodga YOZMANG, Render Environment'ga qo'ying.
+# ":free" bilan tugaydigan modellar bepul. Ro'yxat o'zgarib tursa, SITE_MODELS bilan almashtiring.
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_URL = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1").rstrip("/")
 FAST_MODEL = os.getenv("FAST_MODEL", "gemini-3.5-flash-lite")
 FAST_CHAIN = list(dict.fromkeys([FAST_MODEL, *FALLBACKS, MODEL]))
 TTS_MODELS = _list("TTS_MODELS", "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts")
@@ -201,6 +209,68 @@ async def ask(contents, system, json_mode=False, max_tokens=8192, temperature=0.
     raise RuntimeError(f"Barcha modellar xato berdi: {last}")
 
 
+# ----------------------------------------------------------------- OPENROUTER (saytlar)
+async def site_stream(body: dict) -> str:
+    text, finish = [], None
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}"}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=20)) as http:
+        async with http.stream("POST", f"{OPENROUTER_URL}/chat/completions",
+                               headers=headers, json=body) as r:
+            if r.status_code != 200:
+                error = (await r.aread()).decode(errors="replace")[:400]
+                raise RuntimeError(f"{r.status_code} {error}")
+            async for line in r.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                if chunk.get("error"):
+                    raise RuntimeError(str(chunk["error"])[:400])
+                for choice in chunk.get("choices") or []:
+                    text.append((choice.get("delta") or {}).get("content") or "")
+                    finish = choice.get("finish_reason") or finish
+    result = "".join(text).strip()
+    if finish is None or not result:
+        raise RuntimeError("javob to'liq kelmadi")
+    if finish == "length":
+        raise RuntimeError("javob uzunlik chegarasida kesildi")
+    return result
+
+
+async def ask_openrouter(prompt: str, system: str, max_tokens: int, temperature: float,
+                         timeout: int = 900) -> str:
+    errors = []
+    for model in SITE_MODELS:
+        body = {"model": model, "stream": True, "max_tokens": max_tokens, "temperature": temperature,
+                "reasoning": {"effort": "low"},  # kam "o'ylaydi": tezroq yozadi
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+        try:
+            return await asyncio.wait_for(site_stream(body), timeout=timeout)
+        except (RuntimeError, httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
+            errors.append(f"{model}: {e!r}"[:300])
+            log.warning("OpenRouter xato (%s): %r", model, e)
+    raise RuntimeError("SITE_FAIL: " + " | ".join(errors))
+
+
+async def ask_site(prompt: str, system: str, max_tokens: int, temperature: float,
+                   think: bool, timeout: int) -> str:
+    """Sayt: OPENROUTER_API_KEY bo'lsa OpenRouter, hali qo'yilmagan bo'lsa Gemini."""
+    if OPENROUTER_API_KEY:
+        return await ask_openrouter(prompt, system, max_tokens, temperature, timeout)
+    return await ask(prompt, system, max_tokens=max_tokens, temperature=temperature,
+                     timeout=timeout, think="MEDIUM" if think else "LOW")
+
+
+def code_only(t: str) -> str:
+    """Model izoh yoki ``` qo'shib yuborsa, faqat kodni ajratadi."""
+    blocks = re.findall(r"^```[a-zA-Z]*[ \t]*\n(.*?)^```", t, flags=re.S | re.M)
+    t = max(blocks, key=len) if blocks else strip_fences(t)
+    page = re.search(r"<!DOCTYPE html.*</html>", t, flags=re.S | re.I)
+    return (page.group(0) if page else t).strip()
+
+
 def strip_fences(t: str) -> str:
     t = re.sub(r"^```[a-zA-Z]*\s*", "", t.strip())
     return re.sub(r"\s*```$", "", t).strip()
@@ -302,6 +372,10 @@ async def safe(update: Update, coro):
             msg = "🎨 Rasm xizmati hozir ishlamayapti. Keyinroq urinib ko'ring: @berdaliyav"
             if is_admin(update):
                 msg += "\n\n🔧 Sabab: " + hide_secrets(str(e))[:600]
+        if "SITE_FAIL" in str(e):
+            msg = "🌐 Sayt xizmati hozir ishlamayapti. Keyinroq urinib ko'ring: @berdaliyav"
+            if is_admin(update):
+                msg += "\n\n🔧 Sabab: " + hide_secrets(str(e))[:600]
         await update.effective_message.reply_text(msg)
 
 
@@ -311,7 +385,7 @@ def is_admin(update: Update) -> bool:
 
 
 def hide_secrets(text: str) -> str:
-    for secret in (BOT_TOKEN, *GEMINI_KEYS, CF_API_TOKEN):
+    for secret in (BOT_TOKEN, *GEMINI_KEYS, CF_API_TOKEN, OPENROUTER_API_KEY):
         if secret:
             text = text.replace(secret, "***")
     return text
@@ -483,13 +557,20 @@ async def save_db(bot) -> bool:
             return True
         DBS["dirty"] = False
         try:
-            file = InputFile(io.BytesIO(json.dumps(DB).encode()), filename=DB_FILE)
+            payload = json.dumps(DB).encode()
+            caption = "🗄 Bot bazasi. O'chirmang va boshqa xabarni qadamang."
             if DBS["msg"]:
-                await bot.edit_message_media(chat_id=ADMIN_ID, message_id=DBS["msg"],
-                                             media=InputMediaDocument(file))
-            else:
-                m = await bot.send_document(ADMIN_ID, file, disable_notification=True,
-                                            caption="🗄 Bot bazasi. O'chirmang va boshqa xabarni qadamang.")
+                try:  # bytes berilishi shart: tayyor InputFile bu yerda biriktirilmay qoladi
+                    await bot.edit_message_media(
+                        chat_id=ADMIN_ID, message_id=DBS["msg"],
+                        media=InputMediaDocument(payload, filename=DB_FILE, caption=caption))
+                except BadRequest as e:
+                    if "message to edit not found" not in str(e).lower():
+                        raise
+                    DBS["msg"] = None  # xabar o'chirilgan: yangisini yuboramiz
+            if not DBS["msg"]:
+                m = await bot.send_document(ADMIN_ID, InputFile(payload, filename=DB_FILE),
+                                            disable_notification=True, caption=caption)
                 await bot.pin_chat_message(ADMIN_ID, m.message_id, disable_notification=True)
                 DBS["msg"] = m.message_id
             DBS["error"] = ""
@@ -876,8 +957,8 @@ async def site_menu(update: Update, brief: str):
     await update.effective_message.reply_text(
         "🌐 Qaysi usulda yasaymiz?",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("⚡ Tez (~1 daqiqa)", callback_data="site:fast")],
-            [InlineKeyboardButton("💎 Mukammal (5-10 daqiqagacha)", callback_data="site:pro")],
+            [InlineKeyboardButton("⚡ Tez (3-7 daqiqa)", callback_data="site:fast")],
+            [InlineKeyboardButton("💎 Mukammal (10-30 daqiqa)", callback_data="site:pro")],
         ]))
 
 
@@ -885,18 +966,19 @@ async def site_menu(update: Update, brief: str):
 async def do_site(update: Update, brief: str, pro: bool):
     status = await update.effective_message.reply_text("🌐 Sayt yozilyapti...")
     if not pro:
-        html = await ask(f"Sayt tavsifi: {brief}", SITE_SYSTEM, max_tokens=12000,
-                         temperature=0.7, timeout=100, think="LOW")
+        html = await ask_site(f"Sayt tavsifi: {brief}", SITE_SYSTEM, max_tokens=40000,
+                              temperature=0.7, think=False, timeout=900)
     else:
         await status.edit_text("💎 1/4: reja tuzilyapti...")
-        context = f"Sayt tavsifi: {brief}\n\nReja:\n" + await ask(
-            f"Sayt tavsifi: {brief}", PLAN_SYSTEM, timeout=180, think="MEDIUM")
+        context = f"Sayt tavsifi: {brief}\n\nReja:\n" + await ask_site(
+            f"Sayt tavsifi: {brief}", PLAN_SYSTEM, max_tokens=16000, temperature=0.5,
+            think=True, timeout=600)
         done = []
         for i, (name, task) in enumerate(PRO_PARTS, start=2):
             await status.edit_text(f"💎 {i}/4: {name} yozilyapti...")
-            part = strip_fences(await ask(
-                f"{context}\n\nVazifa: {task}", PRO_RULES, max_tokens=60000,
-                temperature=0.6, timeout=420, think="MEDIUM"))
+            part = code_only(await ask_site(
+                f"{context}\n\nVazifa: {task}", PRO_RULES, max_tokens=50000,
+                temperature=0.6, think=False, timeout=1500))
             done.append(part)
             context += f"\n\nTayyor {name}:\n{part}"
         css, body, js = done
@@ -904,7 +986,7 @@ async def do_site(update: Update, brief: str, pro: bool):
                 '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
                 f"<title>Sayt</title>\n<style>\n{css}\n</style>\n</head>\n<body>\n{body}\n"
                 f"<script>\n{js}\n</script>\n</body>\n</html>")
-    html = strip_fences(html)
+    html = code_only(html)
     await update.effective_message.reply_document(
         document=io.BytesIO(html.encode("utf-8")), filename="index.html",
         caption=f"✅ Tayyor ({len(html.encode()) // 1024} KB)! Yuklab olib brauzerda oching.")
@@ -1299,6 +1381,11 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await save_db(context.bot):
             raise RuntimeError(f"ADMIN_ID={ADMIN_ID}. Sabab: {DBS['error'] or 'nomaʼlum'}")
 
+    async def site_check():
+        if not OPENROUTER_API_KEY:
+            raise RuntimeError("OPENROUTER_API_KEY qo'yilmagan (saytlar hozircha Gemini'da)")
+        await ask_openrouter("Salom", "Qisqa javob ber", max_tokens=4000, temperature=0.2, timeout=120)
+
     lines = []
     for name, check in (
         ("Majburiy obuna", channel_check),
@@ -1306,6 +1393,7 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("Gemini matn", lambda: ask("Salom", "Qisqa javob ber", models=[FAST_MODEL], timeout=30)),
         ("Gemini ovoz", lambda: gemini_tts("Salom", "Kore", "calm")),
         ("Cloudflare rasm", cf_check),
+        ("OpenRouter sayt", site_check),
     ):
         try:
             await check()
@@ -1318,7 +1406,10 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.wait_for(c.aio.models.generate_content(model=FAST_MODEL, contents="Salom"), 30)
             lines.append(f"✅ Gemini {i}-kalit")
         except Exception as e:  # noqa: BLE001
-            lines.append(f"❌ Gemini {i}-kalit: {hide_secrets(str(e))[:300]}")
+            if getattr(e, "code", None) == 503:
+                lines.append(f"⚠️ Gemini {i}-kalit: Google serveri band, birozdan keyin /tekshir")
+            else:
+                lines.append(f"❌ Gemini {i}-kalit: {hide_secrets(str(e))[:300]}")
     await msg.reply_text("\n\n".join(lines)[:4000])
 
 
