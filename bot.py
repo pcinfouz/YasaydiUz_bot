@@ -787,22 +787,40 @@ async def stat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 BUY_RE = re.compile(r"premium\s+sotib\s+olmoqchiman\b.*?\bID\s*:?\s*(\d{5,15})", re.I | re.S)
 BUY_WAIT: dict = {}  # {chat_id: {"buyer": ID, "at": vaqt, "receipt": chek keldimi}}
 BIZ_CACHE: dict = {}  # {ulanish_id: (ruxsat, muddat)}
+BIZ_SEEN = {"keldi": "", "natija": ""}  # /tekshir uchun (xabar matni saqlanmaydi)
 BUY_REPEAT = 60  # sekund: bir xil xabarga qayta-qayta javob bermaslik uchun
 
 
+async def tell_owner(bot, text: str):
+    try:
+        await bot.send_message(ADMIN_ID, text)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Egasiga xabar bormadi: %r", e)
+
+
 async def my_business(bot, connection_id: str) -> bool:
-    """Ulanish aynan EGASINIKI va javob yozishga ruxsat borligini tekshiradi."""
+    """Ulanish EGASINIKI va javob yozish mumkinligini tekshiradi; bo'lmasa sababini egasiga yozadi."""
     cached = BIZ_CACHE.get(connection_id)
     if cached and cached[1] > monotonic():
         return cached[0]
+    why = ""
     try:
         c = await bot.get_business_connection(connection_id)
+        owner = c.user.id == ADMIN_ID or (c.user.username or "").lower() == ADMIN
+        if not c.is_enabled:
+            why = "Chat Automation ulanishi o'chirilgan"
+        elif not owner:
+            why = f"bot boshqa akkauntga ulangan (ID {c.user.id}). Render'dagi ADMIN_ID ni tekshiring"
+        elif not (c.rights and c.rights.can_reply):
+            why = "javob yozish ruxsati o'chiq: Chat Automation -> Bot permissions -> Reply to Messages"
     except Exception as e:  # noqa: BLE001
-        log.warning("Ulanishni tekshirib bo'lmadi: %r", e)
-        return False
-    ok = bool(c.is_enabled and c.user.id == ADMIN_ID and c.rights and c.rights.can_reply)
-    BIZ_CACHE[connection_id] = (ok, monotonic() + 300)
-    return ok
+        why = hide_secrets(str(e))[:300]
+    BIZ_CACHE[connection_id] = (not why, monotonic() + 60)
+    if why:
+        BIZ_SEEN["natija"] = why
+        log.warning("Avto javob ketmadi: %s", why)
+        await tell_owner(bot, f"⚠️ Avto javob ketmadi: {why}")
+    return not why
 
 
 def buy_reply(buyer: int) -> str:
@@ -838,6 +856,7 @@ async def on_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(ADMIN_ID, "⚠️ Premium so'rashdi, lekin CARD_NUMBER qo'yilmagan.")
             return
         await msg.reply_text(buy_reply(buyer), parse_mode="HTML")
+        BIZ_SEEN["natija"] = "karta yuborildi"
         BUY_WAIT[chat] = {"buyer": buyer, "at": monotonic(), "receipt": False}
         return
 
@@ -884,10 +903,13 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         raise ApplicationHandlerStop
     if update.business_message or update.edited_business_message or update.deleted_business_messages:
         if update.business_message:
+            BIZ_SEEN["keldi"] = datetime.now(TZ).strftime("%H:%M")
             try:
                 await on_business(update, context)
             except Exception as e:  # noqa: BLE001
                 log.exception("Avto javob xatosi: %s", e)
+                BIZ_SEEN["natija"] = hide_secrets(str(e))[:300]
+                await tell_owner(context.bot, f"⚠️ Avto javob xatosi: {BIZ_SEEN['natija']}")
         raise ApplicationHandlerStop
     user, q = update.effective_user, update.callback_query
     if not user:
@@ -1839,6 +1861,9 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 lines.append(f"⚠️ Gemini {i}-kalit: Google serveri band, birozdan keyin /tekshir")
             else:
                 lines.append(f"❌ Gemini {i}-kalit: {hide_secrets(str(e))[:300]}")
+    seen = (f"oxirgi xabar {BIZ_SEEN['keldi']} da keldi. {BIZ_SEEN['natija']}" if BIZ_SEEN["keldi"]
+            else "bot qayta ishga tushgandan beri hech narsa kelmadi")
+    lines.insert(2, f"ℹ️ Shaxsiy chatlar: {seen}")
     await msg.reply_text("\n\n".join(lines)[:4000])
 
 
@@ -1896,7 +1921,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Bot ishga tushdi")
-    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    app.run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
