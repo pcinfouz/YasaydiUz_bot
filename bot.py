@@ -75,6 +75,9 @@ HISTORY_LIMIT = 14
 MAX_CHATS = 80
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 FFMPEG_LOCK = asyncio.Semaphore(1)  # Render xotirasi uchun bittadan
+# Shaxsiy akkauntdagi avto javob. Render Environment'ga qo'ying (yoki "" ichiga yozing).
+CARD_NUMBER = os.getenv("CARD_NUMBER", "").strip() or ""  # masalan: 8600 0000 0000 0000
+CARD_OWNER = os.getenv("CARD_OWNER", "").strip() or ""    # kartadagi ism
 
 # Bir nechta kalit: Render'da GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3.
 # Bittasining limiti tugasa, keyingisi ishlaydi. Har biri ALOHIDA Google loyihasidan bo'lsin.
@@ -725,6 +728,11 @@ async def admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE, value
         usage(uid).clear()
     DBS["dirty"] = True
     saved = await save_db(context.bot)
+    if action == "give":  # mijozga ham xabar boradi
+        try:
+            await context.bot.send_message(uid, f"🎉 Premium yoqildi! {DB['premium'][str(uid)]} gacha.")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Foydalanuvchiga xabar bormadi: %r", e)
     text, keys = user_card(uid)
     await msg.reply_text(("✅ Bajarildi\n\n" if saved else "⚠️ Bajarildi, lekin saqlanmadi\n\n") + text,
                          reply_markup=keys)
@@ -773,6 +781,79 @@ async def stat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
          + f"\n\n📊 Bugun:\n{rows}\n\n🗄 Saqlash: {'✅' if DBS['ready'] else '❌'}")[:4000])
 
 
+# ----------------------------------------------------------------- AVTO JAVOB (shaxsiy akkaunt)
+# Bot egasining akkauntiga "Chat Automation" orqali ulanadi. Faqat "Sotib olish"
+# tugmasidagi tayyor matnga javob beradi, boshqa xabarlarga TEGMAYDI.
+BUY_RE = re.compile(r"premium\s+sotib\s+olmoqchiman\b.*?\bID\s*:?\s*(\d{5,15})", re.I | re.S)
+BUY_WAIT: dict = {}  # {chat_id: {"buyer": ID, "at": vaqt, "receipt": chek keldimi}}
+BIZ_CACHE: dict = {}  # {ulanish_id: (ruxsat, muddat)}
+BUY_REPEAT = 60  # sekund: bir xil xabarga qayta-qayta javob bermaslik uchun
+
+
+async def my_business(bot, connection_id: str) -> bool:
+    """Ulanish aynan EGASINIKI va javob yozishga ruxsat borligini tekshiradi."""
+    cached = BIZ_CACHE.get(connection_id)
+    if cached and cached[1] > monotonic():
+        return cached[0]
+    try:
+        c = await bot.get_business_connection(connection_id)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Ulanishni tekshirib bo'lmadi: %r", e)
+        return False
+    ok = bool(c.is_enabled and c.user.id == ADMIN_ID and c.rights and c.rights.can_reply)
+    BIZ_CACHE[connection_id] = (ok, monotonic() + 300)
+    return ok
+
+
+def buy_reply(buyer: int) -> str:
+    owner = f"\n👤 {html.escape(CARD_OWNER)}" if CARD_OWNER else ""
+    return ("Va alaykum assalom! 😊\n\n"
+            f"💎 Premium: <b>{html.escape(PRICE)}</b>\n\n"
+            f"💳 Karta: <code>{html.escape(CARD_NUMBER)}</code>{owner}\n\n"
+            "📌 Avval to'lov qiling, keyin <b>chek rasmini</b> shu chatga yuboring. "
+            "Tekshirib, premiumni yoqib beraman.\n"
+            f"🆔 ID: <code>{buyer}</code>")
+
+
+async def on_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.business_message
+    chat = msg.chat.id
+    # faqat mijoz yozgani: o'zingiz yoki bot yuborgan xabarlar o'tkazib yuboriladi
+    if chat == ADMIN_ID or not msg.from_user or msg.from_user.id != chat or msg.sender_business_bot:
+        return
+    match = BUY_RE.search(msg.text or "")
+    wait = BUY_WAIT.get(chat)
+    is_receipt = bool(wait and not wait["receipt"] and monotonic() - wait["at"] < 86400
+                      and (msg.photo or msg.document))
+    if not (match or is_receipt):
+        return
+    if not await my_business(context.bot, msg.business_connection_id):
+        return
+
+    if match:
+        buyer = int(match.group(1))
+        if wait and wait["buyer"] == buyer and monotonic() - wait["at"] < BUY_REPEAT:
+            return
+        if not CARD_NUMBER:
+            await context.bot.send_message(ADMIN_ID, "⚠️ Premium so'rashdi, lekin CARD_NUMBER qo'yilmagan.")
+            return
+        await msg.reply_text(buy_reply(buyer), parse_mode="HTML")
+        BUY_WAIT[chat] = {"buyer": buyer, "at": monotonic(), "receipt": False}
+        return
+
+    # chek (rasm yoki fayl) keldi: egasiga tugmali xabar. Premium O'ZI yoqilmaydi.
+    wait["receipt"] = True
+    await load_db(context.bot)
+    card, keys = user_card(wait["buyer"])
+    user = msg.from_user
+    tag = f" @{user.username}" if user.username else ""
+    await context.bot.send_message(
+        ADMIN_ID,
+        f"🧾 Chek keldi: {user.first_name}{tag}\n"
+        "Avval pul kartaga tushganini tekshiring, keyin 💎 +30 kun bosing.\n\n" + card,
+        reply_markup=keys)
+
+
 # ----------------------------------------------------------------- MAJBURIY OBUNA
 async def subscribed(bot, uid: int) -> bool:
     if SUB_CACHE.get(uid, 0) > monotonic():
@@ -797,6 +878,17 @@ def sub_keyboard():
 
 async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Har bir so'rovdan oldin obunani tekshiradi."""
+    # MUHIM: shaxsiy chatlaringizdagi xabarlar AI, obuna va statistikaga O'TMASIN
+    if update.business_connection:
+        BIZ_CACHE.clear()  # ulanish yoki ruxsat o'zgardi
+        raise ApplicationHandlerStop
+    if update.business_message or update.edited_business_message or update.deleted_business_messages:
+        if update.business_message:
+            try:
+                await on_business(update, context)
+            except Exception as e:  # noqa: BLE001
+                log.exception("Avto javob xatosi: %s", e)
+        raise ApplicationHandlerStop
     user, q = update.effective_user, update.callback_query
     if not user:
         return
@@ -1716,9 +1808,16 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             raise RuntimeError("OPENROUTER_API_KEY qo'yilmagan (saytlar hozircha Gemini'da)")
         await ask_openrouter("Salom", "Qisqa javob ber", max_tokens=4000, temperature=0.2, timeout=120)
 
+    async def auto_check():
+        if not CARD_NUMBER:
+            raise RuntimeError("CARD_NUMBER qo'yilmagan")
+        if not (await context.bot.get_me()).can_connect_to_business:
+            raise RuntimeError("@BotFather'da Secretary (Business) Mode yoqilmagan")
+
     lines = []
     for name, check in (
         ("Majburiy obuna", channel_check),
+        ("Avto javob", auto_check),
         ("Premium bazasi", db_check),
         ("Gemini matn", lambda: ask("Salom", "Qisqa javob ber", models=[FAST_MODEL], timeout=30)),
         ("Gemini ovoz", lambda: gemini_tts("Salom", "Kore", "calm")),
@@ -1797,7 +1896,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Bot ishga tushdi")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
