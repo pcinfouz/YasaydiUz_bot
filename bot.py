@@ -30,7 +30,7 @@ from PIL import Image
 from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
                       InputMediaDocument, Update)
 from telegram.constants import ChatAction
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
     Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
     ContextTypes, MessageHandler, TypeHandler, filters,
@@ -407,10 +407,14 @@ LIMITS = {  # tur: (nomi, oddiy, premium) — kunlik, har bir foydalanuvchiga
     "xat": ("📄 Xat, ariza", 10, 30),
     "slide": ("📊 Slayd", 2, 10),
     "pdf": ("📑 PDF tahlil", 2, 10),
+    "listen": ("🎙 Ovozli xabar", 10, 50),
 }
 UNITS = {"voice": "sekund"}  # qolganlari "ta"
 # premium: {id: tugash sanasi}; users: {id: {n: ism, u: username, f: birinchi kun, l: oxirgi kun}}
-DB = {"premium": {}, "day": "", "used": {}, "users": {}}
+DB = {"premium": {}, "day": "", "used": {}, "users": {},
+      # promos: {KOD: {max, days, used: [id]}}; refs: {yangi_id: {by, ok}}; bonus: {id: olingan sana}
+      "promos": {}, "refs": {}, "bonus": {}}
+BONUS = {"chat": 10, "solve": 3, "image": 1}  # /bonus: shu kunga qo'shiladigan limit
 DBS = {"ready": False, "dirty": False, "msg": None, "task": None, "error": ""}
 DB_LOCK = asyncio.Lock()
 SUB_CACHE: dict = {}
@@ -460,7 +464,11 @@ def unit(k: str) -> str:
 
 def top_limit(uid: int, k: str) -> int:
     _, free, prem = LIMITS[k]
-    return prem if is_premium(uid) else free
+    return (prem if is_premium(uid) else free) + bonus_of(uid, k)
+
+
+def bonus_of(uid: int, k: str) -> int:
+    return BONUS.get(k, 0) if DB["bonus"].get(str(uid)) == today() else 0
 
 
 def left_of(uid: int, k: str) -> int:
@@ -521,6 +529,8 @@ async def load_db(bot):
     if not ADMIN_ID or DBS["ready"]:
         return
     async with DB_LOCK:
+        if DBS["ready"]:  # navbat kutguncha boshqasi o'qib bo'lgan
+            return
         try:
             pinned = (await bot.get_chat(ADMIN_ID)).pinned_message
             if pinned is not None:
@@ -535,6 +545,8 @@ async def load_db(bot):
                 for key, saved in old.get("users", {}).items():
                     now = DB["users"].get(key)
                     DB["users"][key] = {**saved, **now, "f": saved["f"]} if now else saved
+                for key in ("promos", "refs", "bonus"):  # qayta ishga tushganda tiklanadi
+                    DB[key] = {**old.get(key, {}), **DB[key]}
                 if old.get("day") == today():
                     DB["day"], DB["used"] = today(), {**old.get("used", {}), **usage_all()}
                 DBS["msg"] = pinned.message_id
@@ -789,11 +801,13 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         return
     if not user.is_bot:
+        await remember_ref(update, context)  # track() dan OLDIN: odam yangimi?
         track(user)
     if q and q.data == "sub:check":
         SUB_CACHE.pop(user.id, None)
         if await subscribed(context.bot, user.id):
             await q.answer("✅ Rahmat!")
+            await confirm_ref(context.bot, user.id)
             await q.edit_message_text("✅ Obuna tasdiqlandi!")
             await start(update, context)
         else:
@@ -803,6 +817,7 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg and (msg.text or "").startswith(("/id", "/tekshir")):
         return
     if await subscribed(context.bot, user.id):
+        await confirm_ref(context.bot, user.id)
         return
     if q:
         await q.answer()
@@ -812,6 +827,262 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Pastdagi tugma orqali obuna bo'ling, keyin tasdiqlash tugmasini bosing.",
             parse_mode="HTML", reply_markup=sub_keyboard())
     raise ApplicationHandlerStop
+
+
+# ----------------------------------------------------------------- YANGI FUNKSIYALAR
+async def db_ready(update: Update, bot) -> bool:
+    """Baza o'qilmagan bo'lsa yozmaymiz, aks holda ma'lumot yo'qoladi."""
+    await load_db(bot)
+    if DBS["ready"]:
+        return True
+    await update.effective_message.reply_text("⚠️ Baza hozircha tayyor emas. Birozdan keyin urinib ko'ring.")
+    return False
+
+
+async def save_now(bot) -> bool:
+    DBS["dirty"] = True
+    return await save_db(bot)
+
+
+# ---- /taklif
+REF_GOAL = 10  # nechta yangi odam
+REF_DAYS = 30  # necha kun premium
+
+
+def ref_count(inviter: str) -> int:
+    return sum(1 for r in DB["refs"].values() if r["ok"] and r["by"] == inviter)
+
+
+async def remember_ref(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/start ref_ID bilan kelgan YANGI odamni yozib qo'yadi (obuna keyin tekshiriladi)."""
+    msg = update.message
+    parts = (msg.text or "").split() if msg else []
+    if len(parts) != 2 or parts[0].split("@")[0] != "/start" or not parts[1].startswith("ref_"):
+        return
+    await load_db(context.bot)
+    if not DBS["ready"]:
+        return
+    uid, inviter = str(update.effective_user.id), parts[1][4:]
+    # eski foydalanuvchi, o'zini o'zi yoki noma'lum havola hisoblanmaydi
+    if uid in DB["users"] or uid in DB["refs"] or inviter == uid or inviter not in DB["users"]:
+        return
+    DB["refs"][uid] = {"by": inviter, "ok": False}
+    await save_now(context.bot)
+
+
+async def confirm_ref(bot, uid: int):
+    """Taklif qilingan odam kanalga rostdan obuna bo'lsa, hisobga oladi."""
+    rec = DB["refs"].get(str(uid))
+    if not rec or rec["ok"]:
+        return
+    try:  # subscribed() xatoda hammani o'tkazadi, shuning uchun bu yerda qat'iy tekshiruv
+        m = await bot.get_chat_member(CHANNEL, uid)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Taklif: obunani tekshirib bo'lmadi: %r", e)
+        return
+    if not (m.status in ("member", "administrator", "creator")
+            or (m.status == "restricted" and m.is_member)):
+        return
+    if rec["ok"]:  # parallel so'rov allaqachon hisoblagan
+        return
+    rec["ok"] = True
+    inviter = int(rec["by"])
+    count = ref_count(rec["by"])
+    if count % REF_GOAL == 0:
+        until = grant_premium(inviter, REF_DAYS)
+        text = f"🎉 {count} ta do'stingiz qo'shildi! Premium {until} gacha yoqildi."
+    else:
+        text = f"👥 Taklifingiz bilan yangi odam qo'shildi: {count % REF_GOAL}/{REF_GOAL}"
+    await save_now(bot)
+    try:
+        await bot.send_message(inviter, text)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Taklif qilganga xabar bormadi: %r", e)
+
+
+async def taklif_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await db_ready(update, context.bot):
+        return
+    uid = update.effective_user.id
+    count = ref_count(str(uid))
+    await update.effective_message.reply_text(
+        f"👥 Sizning shaxsiy havolangiz:\nhttps://t.me/{context.bot.username}?start=ref_{uid}\n\n"
+        f"{REF_GOAL} ta yangi odam shu havola orqali kirib, kanalga obuna bo'lsa, "
+        f"sizga {REF_DAYS} kunlik premium o'zi yoqiladi.\n\n"
+        f"📊 Hozir: {count % REF_GOAL}/{REF_GOAL} (jami: {count})")
+
+
+# ---- /bonus
+async def bonus_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await db_ready(update, context.bot):
+        return
+    uid = str(update.effective_user.id)
+    if DB["bonus"].get(uid) == today():
+        await update.effective_message.reply_text("🎁 Bugungi bonusni olib bo'lgansiz. Ertaga yana keling!")
+        return
+    DB["bonus"][uid] = today()
+    await save_now(context.bot)
+    await update.effective_message.reply_text(
+        f"🎁 Bonus qo'shildi: +{BONUS['chat']} savol, +{BONUS['solve']} misol, +{BONUS['image']} rasm.\n"
+        "Faqat bugun amal qiladi. Qolgan limit: /limit")
+
+
+def start_keyboard():
+    return InlineKeyboardMarkup([*plans_keyboard().inline_keyboard,
+                                 [InlineKeyboardButton("🎁 Kunlik bonus", callback_data="bonus:get")]])
+
+
+# ---- /promo
+async def promo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not context.args:
+        await msg.reply_text("Masalan: /promo KOD")
+        return
+    if not await db_ready(update, context.bot):
+        return
+    uid, code = update.effective_user.id, context.args[0].upper()
+    promo = DB["promos"].get(code)
+    # tekshirish va yozish orasida await yo'q: limitdan oshib ketmaydi
+    if not promo:
+        await msg.reply_text("❌ Bunday promokod yo'q.")
+    elif uid in promo["used"]:
+        await msg.reply_text("☝️ Siz bu kodni ishlatib bo'lgansiz.")
+    elif len(promo["used"]) >= promo["max"]:
+        await msg.reply_text("⌛ Bu kodning limiti tugagan.")
+    else:
+        promo["used"].append(uid)
+        until = grant_premium(uid, promo["days"])
+        await save_now(context.bot)
+        await msg.reply_text(f"🎉 Promokod qabul qilindi! Premium {until} gacha yoqildi.")
+
+
+async def promo_new_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/promo_new KOD kishi_soni kun"""
+    if not is_admin(update):
+        return
+    msg = update.effective_message
+    try:
+        code, people, days = context.args
+        code, people, days = code.upper(), int(people), int(days)
+        if not (re.fullmatch(r"[A-Z0-9_-]{3,32}", code) and people > 0 and 0 < days <= 3650):
+            raise ValueError
+    except ValueError:
+        await msg.reply_text("Masalan: /promo_new F33HA 3 3  (kod, necha kishi, necha kun)\n"
+                             "Kod: 3-32 ta lotin harfi yoki raqam.")
+        return
+    if not await db_ready(update, context.bot):
+        return
+    if code in DB["promos"]:
+        await msg.reply_text(f"Bu kod bor. Avval o'chiring: /promo_del {code}")
+        return
+    DB["promos"][code] = {"max": people, "days": days, "used": []}
+    saved = await save_now(context.bot)
+    await msg.reply_text(f"✅ Promokod: {code}\n👥 {people} kishi, 💎 {days} kun\n"
+                         f"Foydalanish: /promo {code}"
+                         + ("" if saved else "\n⚠️ Saqlanmadi! /tekshir ni bosing."))
+
+
+async def promo_list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update) or not await db_ready(update, context.bot):
+        return
+    rows = "\n".join(f"• {code}: {len(p['used'])}/{p['max']} kishi, {p['days']} kun"
+                     for code, p in DB["promos"].items())
+    await update.effective_message.reply_text(("🎟 Promokodlar\n\n" + (rows or "hali yo'q"))[:4000])
+
+
+async def promo_del_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    msg = update.effective_message
+    if not context.args:
+        await msg.reply_text("Masalan: /promo_del F33HA")
+        return
+    if not await db_ready(update, context.bot):
+        return
+    code = context.args[0].upper()
+    if DB["promos"].pop(code, None) is None:
+        await msg.reply_text("❌ Bunday kod yo'q.")
+        return
+    saved = await save_now(context.bot)
+    await msg.reply_text(f"🗑 {code} o'chirildi. Olingan premiumlar qoladi."
+                         + ("" if saved else "\n⚠️ Saqlanmadi! /tekshir ni bosing."))
+
+
+# ---- /xabar
+BROADCAST = {"busy": False, "task": None}
+BROADCAST_DELAY = 0.1  # sekund: Telegram bloklamasligi uchun (sekundiga 10 tadan kam)
+
+
+def recipients(admin_uid: int) -> list:
+    return [int(k) for k in DB["users"] if int(k) not in (ADMIN_ID, admin_uid)]
+
+
+async def xabar_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    msg = update.effective_message
+    src = msg.reply_to_message
+    if not src or not (src.text or src.photo or src.video):
+        await msg.reply_text("📣 Matn, rasm yoki videoga reply qilib /xabar yozing.")
+        return
+    if not await db_ready(update, context.bot):
+        return
+    st(update.effective_chat.id)["xabar"] = src.message_id
+    count = len(recipients(update.effective_user.id))
+    await msg.reply_text(
+        f"📣 Shu xabar {count} ta foydalanuvchiga yuborilsinmi?",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Yuborish", callback_data=f"xabar:yes:{src.message_id}"),
+            InlineKeyboardButton("❌ Bekor qilish", callback_data=f"xabar:no:{src.message_id}")]]))
+
+
+async def broadcast(bot, from_chat: int, message_id: int, targets: list):
+    sent = 0
+    try:
+        for uid in targets:
+            for _ in range(3):
+                try:
+                    await bot.copy_message(uid, from_chat, message_id)
+                    sent += 1
+                    break
+                except RetryAfter as e:  # Telegram "sekinroq" dedi: kutamiz
+                    wait = e.retry_after
+                    if isinstance(wait, timedelta):
+                        wait = wait.total_seconds()
+                    await asyncio.sleep(wait + 1)
+                except Exception as e:  # noqa: BLE001  (botni bloklagan va h.k.)
+                    log.info("Xabar bormadi (%s): %r", uid, e)
+                    break
+            await asyncio.sleep(BROADCAST_DELAY)
+        await bot.send_message(from_chat, f"✅ Yuborish tugadi!\n\n📬 Yetib bordi: {sent} / {len(targets)}\n"
+                                          f"🚫 Yetmadi: {len(targets) - sent}")
+    finally:
+        BROADCAST["busy"] = False
+
+
+async def xabar_button(update: Update, context: ContextTypes.DEFAULT_TYPE, value: str):
+    if not is_admin(update):
+        return
+    q, msg = update.callback_query, update.effective_message
+    answer, _, mid = value.partition(":")
+    chat_id = update.effective_chat.id
+    s = st(chat_id)
+    if s.get("xabar") != int(mid):
+        await msg.reply_text("⌛ So'rov eskirgan, /xabar ni qayta yuboring.")
+        return
+    if answer != "yes":
+        s.pop("xabar")
+        await q.edit_message_text("❌ Bekor qilindi.")
+        return
+    if BROADCAST["busy"]:
+        await msg.reply_text("⏳ Oldingi xabar hali yuborilyapti. Tugagach yana bosing.")
+        return
+    s.pop("xabar")  # ikki marta bosilsa takrorlanmaydi
+    BROADCAST["busy"] = True
+    targets = recipients(update.effective_user.id)
+    # fon vazifasi: bot shu paytda ham ishlayveradi
+    BROADCAST["task"] = asyncio.create_task(broadcast(context.bot, chat_id, int(mid), targets))
+    await q.edit_message_text(f"📤 {len(targets)} ta odamga yuborilyapti...")
 
 
 # ----------------------------------------------------------------- AMALLAR
@@ -1203,6 +1474,54 @@ async def dispatch(update: Update, text: str, image: bytes | None = None):
         await do_chat(update, text, img, solve=(action == "solve"))
 
 
+# ----------------------------------------------------------------- OVOZLI XABARNI TUSHUNISH
+STT_SYSTEM = """Ovozli xabarni matnga aylantir. Faqat aytilgan so'zlarni qaytar: javob berma, izoh yozma.
+O'zbekcha nutqni lotin alifbosida yoz. Hech qanday so'z eshitilmasa, faqat [?] qaytar."""
+LISTEN_MAX = 60  # sekund: token tejash uchun
+
+
+@limited("listen")
+async def do_listen(update: Update, voice):
+    seconds = voice.duration
+    if isinstance(seconds, timedelta):
+        seconds = seconds.total_seconds()
+    if seconds > LISTEN_MAX:
+        await update.effective_message.reply_text(f"🎙 Ovozli xabar {LISTEN_MAX} soniyagacha bo'lsin.")
+        return False
+    await action_bar(update, ChatAction.TYPING)
+    f = await voice.get_file()
+    data = bytes(await f.download_as_bytearray())
+    text = await ask([types.Part.from_bytes(data=data, mime_type="audio/ogg"),
+                      types.Part.from_text(text="Matnga aylantir.")],
+                     STT_SYSTEM, models=FAST_CHAIN, think="MINIMAL", timeout=40,
+                     max_tokens=1000, temperature=0)
+    if text == "[?]":
+        await update.effective_message.reply_text("🎙 Eshitolmadim. Yana bir marta aniqroq ayting.")
+        return
+    await update.effective_message.reply_text(f"🎙 {text[:1000]}")
+    await dispatch(update, text)  # yozma xabar kabi ishlaydi
+
+
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await safe(update, do_listen(update, update.effective_message.voice))
+
+
+# ----------------------------------------------------------------- QR KOD
+def build_qr(text: str) -> bytes:
+    import segno  # requirements.txt: segno
+    buf = io.BytesIO()
+    # make_qr: oddiy QR (make() qisqa matnga Micro QR qiladi, telefonlar o'qimaydi)
+    segno.make_qr(text, error="m").save(buf, kind="png", scale=10, border=4)
+    return buf.getvalue()
+
+
+async def qr_run(update: Update, text: str):
+    if len(text.encode("utf-8")) > 1000:
+        await update.effective_message.reply_text("✂️ Matn juda uzun. Qisqaroq link yoki matn yuboring.")
+        return
+    await update.effective_message.reply_photo(photo=io.BytesIO(build_qr(text)), caption="✅ QR kod tayyor!")
+
+
 # ----------------------------------------------------------------- HANDLERLAR
 START_TEXT = (
     "✨ <b>Assalomu alaykum, {name}!</b>\n"
@@ -1211,7 +1530,9 @@ START_TEXT = (
     "├ /rasm — so'zdan rasm chizish\n"
     "├ rasm yuboring — tahrirlab beraman\n"
     "├ /ovoz — matnni 4 xil ovozda o'qish\n"
-    "└ /round — dumaloq video\n\n"
+    "├ /round — dumaloq video\n"
+    "├ 🎙 ovozli xabar yuboring — tushunaman\n"
+    "└ /qrcode — linkdan QR kod\n\n"
     "💻 <b>SAYT</b>\n"
     "└ /website — ⚡ tez yoki 💎 mukammal\n\n"
     "📚 <b>O'QISH VA ISH</b>\n"
@@ -1224,6 +1545,7 @@ START_TEXT = (
     "└ 📑 PDF yuboring — tahlil qilib beraman\n\n"
     "💡 <i>Masalan:</i> <code>/rasm tog' etagida o'ynayotgan bola</code>\n\n"
     "💎 /premium — tariflar · 📊 /limit — qolgan limit\n"
+    "🎁 /bonus · 👥 /taklif · 🎟 /promo KOD\n"
     "🔄 /new — yangidan boshlash\n"
     "🆘 Yordam: @berdaliyav"
 )
@@ -1234,7 +1556,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         START_TEXT.format(name=name) + ("\n\n👑 Xo'jayin, panel: /admin" if is_admin(update) else ""),
         parse_mode="HTML",
-        reply_markup=plans_keyboard())
+        reply_markup=start_keyboard())
 
 
 async def new_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1301,6 +1623,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if kind == "adm":
         await admin_button(update, context, value)
         return
+    if kind == "bonus":
+        await bonus_cmd(update, context)
+        return
+    if kind == "xabar":
+        await xabar_button(update, context, value)
+        return
     if kind == "plan":
         premium = value == "premium"
         await update.effective_message.reply_text(
@@ -1348,11 +1676,13 @@ async def post_init(app: Application):
         ("matn_tuzat", "Matnni tuzatish"), ("xat", "Xat, ariza, email"),
         ("premium", "Tariflar"), ("limit", "Qolgan limit"),
         ("new", "Tozalash"), ("help", "Yordam"), ("slayd", "Slayd (PowerPoint)"),
+        ("qrcode", "QR kod yasash"), ("bonus", "Kunlik bonus"), ("taklif", "Do'st taklif qilish"), ("promo", "Promokod"),
     ]]
     await app.bot.set_my_commands(commands)
     try:  # egasiga qo'shimcha buyruqlar ko'rinadi
         await app.bot.set_my_commands(
-            [BotCommand("admin", "👑 Admin panel"), BotCommand("tekshir", "Xizmatlarni tekshirish"), *commands],
+            [BotCommand("admin", "👑 Admin panel"), BotCommand("tekshir", "Xizmatlarni tekshirish"),
+             BotCommand("xabar", "Hammaga xabar (reply)"), BotCommand("promo_list", "Promokodlar"), *commands],
             scope=BotCommandScopeChat(ADMIN_ID))
     except Exception as e:  # noqa: BLE001
         log.warning("Admin menyusi qo'yilmadi: %r", e)
@@ -1451,13 +1781,19 @@ def main():
         ("matn_tuzat", text_tool("tuzat", TUZAT_SYSTEM), "Matn yozing yoki xabarga reply qiling."),
         ("xat", text_tool("xat", XAT_SYSTEM, 0.5), "Masalan: /xat direktorga ta'til arizasi"),
         (["slayd", "slide"], do_slide, "Masalan: /slayd Quyosh sistemasi 8 ta"),
+        ("qrcode", qr_run, "Masalan: /qrcode https://t.me/sportup_uz"),
     ]:
         app.add_handler(CommandHandler(names, command(run, usage)))
     app.add_handler(CommandHandler("round", round_cmd))
+    for name, func in (("xabar", xabar_cmd), ("taklif", taklif_cmd), ("bonus", bonus_cmd),
+                       ("promo", promo_cmd), ("promo_new", promo_new_cmd),
+                       ("promo_list", promo_list_cmd), ("promo_del", promo_del_cmd)):
+        app.add_handler(CommandHandler(name, func))
     app.add_handler(CommandHandler("tekshir", check_cmd))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION | filters.Document.VIDEO, on_video))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("Bot ishga tushdi")
