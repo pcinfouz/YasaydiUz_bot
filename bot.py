@@ -64,6 +64,12 @@ TTS_MODELS = _list("TTS_MODELS", "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts
 # TOKEN esa maxfiy: uni kodga YOZMANG, faqat Render'dagi Environment'ga qo'ying.
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip() or "8a3517737b77a04ced1454f7529fe01b"
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
+# Zanjir: CF_API_TOKEN -> CF_API_TOKEN_2 -> CF_API_TOKEN_3. Token BOSHQA Cloudflare akkauntidan
+# bo'lsa, o'sha akkauntning CF_ACCOUNT_ID_2 / CF_ACCOUNT_ID_3 si ham shart. Limit akkauntga beriladi.
+CF_ACCOUNTS = [(n, account, token) for n, account, token in (
+    (n, os.getenv(f"CF_ACCOUNT_ID{s}", "").strip() or CF_ACCOUNT_ID,
+     os.getenv(f"CF_API_TOKEN{s}", "").strip())
+    for n, s in enumerate(("", "_2", "_3"), start=1)) if token]
 ADMIN = os.getenv("ADMIN_USERNAME", "berdaliyav").lower()  # /tekshir faqat unga
 CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b")
 IMAGE_MODELS = _list("IMAGE_MODELS", "gemini-nano-banana-2.1,gemini-3.1-flash-image")
@@ -79,11 +85,10 @@ FFMPEG_LOCK = asyncio.Semaphore(1)  # Render xotirasi uchun bittadan
 CARD_NUMBER = os.getenv("CARD_NUMBER", "").strip() or ""  # masalan: 8600 0000 0000 0000
 CARD_OWNER = os.getenv("CARD_OWNER", "").strip() or ""    # kartadagi ism
 
-# Bir nechta kalit: Render'da GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3.
+# Bir nechta kalit: Render'da GEMINI_API_KEY, GEMINI_API_KEY_2 ... GEMINI_API_KEY_6.
 # Bittasining limiti tugasa, keyingisi ishlaydi. Har biri ALOHIDA Google loyihasidan bo'lsin.
 GEMINI_KEYS = list(dict.fromkeys(k for k in (
-    GEMINI_API_KEY.strip(), os.getenv("GEMINI_API_KEY_2", "").strip(),
-    os.getenv("GEMINI_API_KEY_3", "").strip()) if k))
+    GEMINI_API_KEY.strip(), *(os.getenv(f"GEMINI_API_KEY_{n}", "").strip() for n in range(2, 7))) if k))
 # TTS faqat v1beta da ishlaydi (kutubxona standarti v1)
 CLIENTS = [genai.Client(api_key=k, http_options={"api_version": "v1beta"}) for k in GEMINI_KEYS]
 
@@ -288,8 +293,8 @@ def shrink(data: bytes, side: int) -> bytes:
     return buf.getvalue()
 
 
-async def cf_image(prompt: str, image: bytes | None) -> bytes:
-    url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{CF_IMAGE_MODEL}"
+async def cf_image(prompt: str, image: bytes | None, account: str, token: str) -> bytes:
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CF_IMAGE_MODEL}"
     form = {"prompt": (None, prompt[:2000])}
     w, h = 1024, 1024
     if image:
@@ -300,20 +305,23 @@ async def cf_image(prompt: str, image: bytes | None) -> bytes:
         form["input_image_0"] = ("photo.jpg", small, "image/jpeg")
     form["width"], form["height"] = (None, str(w)), (None, str(h))
     async with httpx.AsyncClient(timeout=120) as http:
-        r = await http.post(url, headers={"Authorization": f"Bearer {CF_API_TOKEN}"}, files=form)
+        r = await http.post(url, headers={"Authorization": f"Bearer {token}"}, files=form)
     if r.status_code != 200:
         raise RuntimeError(f"Cloudflare {r.status_code}: {r.text[:300]}")
     return base64.b64decode(r.json()["result"]["image"])
 
 
 async def make_image(prompt: str, image: bytes | None = None) -> bytes:
-    reason = "CF_ACCOUNT_ID kiritilmagan" if not CF_ACCOUNT_ID else "CF_API_TOKEN kiritilmagan"
-    if CF_ACCOUNT_ID and CF_API_TOKEN:
+    errors = []
+    for n, account, token in CF_ACCOUNTS:  # biri ishlamasa (limit, xato), keyingisi
         try:
-            return await cf_image(prompt, image)
+            return await cf_image(prompt, image, account, token)
         except Exception as e:  # noqa: BLE001
-            reason = str(e) or type(e).__name__
-            log.warning("Cloudflare rasm xato: %r", e)
+            if "has been flagged" in str(e):
+                raise RuntimeError("IMAGE_BLOCKED") from e
+            errors.append(f"{n}-token: {str(e)[:180] or type(e).__name__}")
+            log.warning("Cloudflare %s-token xato: %r", n, e)
+    reason = " | ".join(errors) or "CF_API_TOKEN kiritilmagan"
     parts = [types.Part.from_bytes(data=image, mime_type="image/jpeg")] if image else []
     parts.append(types.Part.from_text(text=prompt))
     for model in IMAGE_MODELS:
@@ -375,6 +383,8 @@ async def safe(update: Update, coro):
             msg = "🎨 Rasm xizmati hozir ishlamayapti. Keyinroq urinib ko'ring: @berdaliyav"
             if is_admin(update):
                 msg += "\n\n🔧 Sabab: " + hide_secrets(str(e))[:600]
+        if "IMAGE_BLOCKED" in str(e):
+            msg = "🚫 Bu so'rov bo'yicha rasm yasab bo'lmaydi. Boshqa narsa yozib ko'ring."
         if "SITE_FAIL" in str(e):
             msg = "🌐 Sayt xizmati hozir ishlamayapti. Keyinroq urinib ko'ring: @berdaliyav"
             if is_admin(update):
@@ -388,7 +398,7 @@ def is_admin(update: Update) -> bool:
 
 
 def hide_secrets(text: str) -> str:
-    for secret in (BOT_TOKEN, *GEMINI_KEYS, CF_API_TOKEN, OPENROUTER_API_KEY):
+    for secret in (BOT_TOKEN, *GEMINI_KEYS, OPENROUTER_API_KEY, *(a[2] for a in CF_ACCOUNTS)):
         if secret:
             text = text.replace(secret, "***")
     return text
@@ -400,7 +410,7 @@ DB_FILE = "yasaydi_db.json"
 LIMITS = {  # tur: (nomi, oddiy, premium) — kunlik, har bir foydalanuvchiga
     "image": ("🎨 Rasm", 2, 10),
     "site": ("🌐 Sayt", 5, 15),
-    "voice": ("🔊 Ovoz", 20, 120),  # SEKUND hisobida
+    "voice": ("🔊 Ovoz", 5, 120),  # SEKUND hisobida; oddiy tarifda kuniga 1 ta, 5 sekundgacha
     "round": ("⭕ Dumaloq video", 5, 20),
     "solve": ("📸 Misol yechish", 10, 50),
     "chat": ("💬 Savol-javob", 30, 200),
@@ -413,6 +423,8 @@ LIMITS = {  # tur: (nomi, oddiy, premium) — kunlik, har bir foydalanuvchiga
     "listen": ("🎙 Ovozli xabar", 10, 50),
 }
 UNITS = {"voice": "sekund"}  # qolganlari "ta"
+VOICE_OVER = ("⛔️ Bepul ovoz limiti tugadi.\n"
+              "Yana haqiqiy (jonli) ovoz qilmoqchi bo'lsangiz, 💎 Premium sotib oling.")
 # premium: {id: tugash sanasi}; users: {id: {n: ism, u: username, f: birinchi kun, l: oxirgi kun}}
 DB = {"premium": {}, "day": "", "used": {}, "users": {},
       # promos: {KOD: {max, days, used: [id]}}; refs: {yangi_id: {by, ok}}; bonus: {id: olingan sana}
@@ -482,6 +494,9 @@ async def limit_over(update: Update, k: str):
     uid = update.effective_user.id
     label, _, prem = LIMITS[k]
     premium = is_premium(uid)
+    if k == "voice" and not premium:
+        await update.effective_message.reply_text(VOICE_OVER, reply_markup=buy_keyboard(uid))
+        return
     await update.effective_message.reply_text(
         f"⛔️ {label}: bugungi limit tugadi ({top_limit(uid, k)} {unit(k)}).\nErtaga yangilanadi."
         + ("" if premium else f"\n\n💎 Premiumda: {prem} {unit(k)}"),
@@ -1477,24 +1492,32 @@ async def do_ovoz(update: Update, key: str, text: str):
                 reply_markup=None if is_premium(uid) else buy_keyboard(uid))
             return
         name, voice, style, backup = VOICES[key]
+        trial = left is not None and not is_premium(uid)  # bepul: 1 ta jonli ovoz
         await action_bar(update, ChatAction.RECORD_VOICE)
         note = ""
         spoken = uzbek_text(text)
         try:
             audio = await gemini_tts(spoken, voice, style)
-        except RuntimeError as e:
+        except RuntimeError as e:  # foydalanuvchiga bildirilmaydi
+            log.warning("Jonli ovoz ishlamadi: %s", hide_secrets(str(e))[:500])
+            if trial:  # bepul urinish kuymaydi, robot ovoz berilmaydi
+                await update.effective_message.reply_text(
+                    "🔊 Ovoz xizmati hozir band. Birozdan keyin qayta urinib ko'ring.")
+                return
             audio = await edge_voice(spoken, backup)
-            note = " (zaxira ovoz: asosiy ovoz ishlamadi)"
-            if is_admin(update):
-                note += "\n🔧 " + hide_secrets(str(e))[:500]
         args = ["-c:a", "libopus", "-b:a", "64k"]
         if left is not None:
             args += ["-t", str(left)]  # qat'iy chegara
         ogg = await ffmpeg(args, audio, "ogg")
         seconds = math.ceil(ogg_seconds(ogg) - 0.05)
-        if left is not None:
+        if trial:
+            note = "\n\n" + VOICE_OVER
+            seconds = left  # bitta ovoz: qolgan sekund ham yopiladi
+        elif left is not None:
             note += f"\n⏱ {seconds} s ishlatildi, {max(0, left - seconds)} s qoldi"
-        await update.effective_message.reply_voice(voice=io.BytesIO(ogg), caption=f"{name}{note}")
+        await update.effective_message.reply_voice(
+            voice=io.BytesIO(ogg), caption=f"{name}{note}",
+            reply_markup=buy_keyboard(uid) if trial else None)
         if left is not None:  # faqat yuborilgandan keyin yechiladi
             used = usage(uid)
             used["voice"] = used.get("voice", 0) + seconds
@@ -1810,10 +1833,14 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     await msg.reply_text("🔍 Tekshiryapman...")
 
-    async def cf_check():
-        if not (CF_ACCOUNT_ID and CF_API_TOKEN):
-            raise RuntimeError("CF_ACCOUNT_ID yoki CF_API_TOKEN qo'yilmagan")
-        await cf_image("a red apple", None)
+    def cf_check(account, token):
+        return lambda: cf_image("a red apple", None, account, token)
+
+    async def cf_missing():
+        raise RuntimeError("CF_API_TOKEN qo'yilmagan")
+
+    cf_checks = [(f"Cloudflare {n}-token" + (" (1-akkaunt ID si bilan)" if n > 1 and a == CF_ACCOUNT_ID else ""),
+                  cf_check(a, t)) for n, a, t in CF_ACCOUNTS] or [("Cloudflare rasm", cf_missing)]
 
     async def channel_check():
         me = await context.bot.get_chat_member(CHANNEL, context.bot.id)
@@ -1843,7 +1870,7 @@ async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("Premium bazasi", db_check),
         ("Gemini matn", lambda: ask("Salom", "Qisqa javob ber", models=[FAST_MODEL], timeout=30)),
         ("Gemini ovoz", lambda: gemini_tts("Salom", "Kore", "calm")),
-        ("Cloudflare rasm", cf_check),
+        *cf_checks,
         ("OpenRouter sayt", site_check),
     ):
         try:
